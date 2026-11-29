@@ -1,0 +1,120 @@
+*PANDUAN LENGKAP INSTALASI & PENGGUNAAN*
+*YANAMIKU MT5 LOCAL TRADE COPIER*
+
+Sistem ini menghubungkan 2 terminal MetaTrader 5 (MT5) secara lokal di dalam 1 Windows VPS tanpa pihak ketiga, tanpa DLL, dan tanpa delay jaringan eksternal.
+
+========================================
+*BAGIAN 1: PERSIAPAN 2 TERMINAL MT5 DI 1 VPS*
+========================================
+
+Pastikan Anda memiliki 2 aplikasi MT5 terpisah yang berjalan bersamaan di Windows VPS Anda:
+
+1. *MT5 SOURCE (Broker A)*: Akun pengirim sinyal / master.
+2. *MT5 DESTINATION (Broker B)*: Akun penerima / yang akan menyalin transaksi.
+
+_Tips jika menggunakan broker yang sama:_
+- Saat menjalankan installer MT5 kedua, klik tombol *Settings* pada jendela instalasi, lalu ubah *Installation Folder* (misalnya: C:\Program Files\MT5 Destination) agar tidak menimpa MT5 pertama.
+- Kedua MT5 wajib dibuka dan tetap berjalan di dalam VPS yang sama.
+
+========================================
+*BAGIAN 2: PASANG EA DI MT5 SOURCE (PENGIRIM)*
+========================================
+
+1. Buka *MT5 Source*, lalu login ke akun trading menggunakan *Investor Password* (Read-Only) atau Master Password.
+2. Tekan tombol *F4* pada keyboard untuk membuka *MetaEditor*.
+3. Pada panel *Navigator* sebelah kiri, klik kanan folder *Experts* -> pilih *New File*.
+4. Pilih *Expert Advisor (template)* -> klik *Next* -> beri nama: *SourceMonitor* -> klik *Finish*.
+5. Hapus seluruh kode bawaan yang muncul, lalu tempel (paste) seluruh source code *SourceMonitor.mq5*.
+6. Tekan tombol *F7* (Compile) dan pastikan di tab *Errors* bagian bawah tertulis: *0 errors, 0 warnings*.
+7. Kembali ke jendela *MT5 Source*. Buka 1 chart bebas (contoh: XAUUSD timeframe M1).
+8. Buka panel *Navigator* (Ctrl+N) -> buka folder *Expert Advisors* -> tarik (drag) *SourceMonitor* ke dalam chart.
+9. Pastikan tombol *Algo Trading* di toolbar atas MT5 menyala hijau (ini dibutuhkan agar timer pembaca transaksi berjalan; EA ini 100% read-only dan tidak akan pernah membuka order di akun Source).
+10. Periksa teks status di pojok kiri atas chart:
+    - Pastikan tertulis: *Communication Status : ONLINE / FILE_OK*
+
+========================================
+*BAGIAN 3: PASANG EA DI MT5 DESTINATION (PENERIMA)*
+========================================
+
+1. Buka *MT5 Destination*, lalu login wajib menggunakan *Master / Trading Password* (bukan Investor Password).
+2. Tekan tombol *F4* untuk membuka *MetaEditor*.
+3. Klik kanan folder *Experts* -> pilih *New File* -> *Expert Advisor (template)* -> beri nama: *TradeCopier* -> klik *Finish*.
+4. Hapus seluruh kode bawaan, tempel (paste) seluruh source code *TradeCopier.mq5*, lalu tekan *F7* (Compile) hingga *0 errors, 0 warnings*.
+5. Kembali ke *MT5 Destination*. Pada jendela *Market Watch* (Ctrl+M), klik kanan lalu pilih *Show All* agar seluruh pasangan mata uang/emas broker muncul.
+6. Buka 1 chart bebas (contoh: XAUUSD M1), lalu tarik (drag) *TradeCopier* ke dalam chart.
+7. Pada pop-up pengaturan EA:
+   - Buka tab *Common* -> wajib centang *Allow Algo Trading*.
+   - Buka tab *Inputs* -> sesuaikan pengaturan lot dan simbol (lihat Bagian 4 di bawah).
+   - Klik *OK*.
+8. Pastikan tombol *Algo Trading* di toolbar atas MT5 berwarna hijau.
+9. Periksa teks status di pojok kiri atas chart:
+   - Pastikan tertulis: *Source Connection : ONLINE (Login ...)*
+
+========================================
+*BAGIAN 4: PENGATURAN PARAMETER (TAB INPUTS)*
+========================================
+
+Atur parameter berikut pada *TradeCopier* sesuai kebutuhan akun Destination Anda:
+
+1. *InpCopierEnabled* = true
+   - true: Copy trade aktif.
+   - false: Jeda sementara (EA berhenti menyalin tanpa menghapus data posisi lama).
+
+2. *Pengaturan Lot (Pilih salah satu metode)*:
+   - *InpLotMultiplier* = 1.0 (Default mengikuti 100% lot Source).
+     _Contoh:_ Jika Source buka 0.10 lot dan Anda isi 0.5, Destination buka 0.05 lot.
+     _Contoh Akun Cent:_ Jika Source akun Standard (0.01) ke Destination akun Cent (1.00), isi InpLotMultiplier = 100.0.
+   - *InpFixedLot* = 0.0
+     Biarkan 0.0 jika ingin memakai Multiplier. Jika diisi angka (misal 0.05), Destination akan selalu membuka 0.05 lot berapa pun lot di Source.
+
+3. *Penyesuaian Nama Simbol Antar-Broker*:
+   - *InpSymbolPrefix* = (kosongkan jika tidak ada awalan).
+   - *InpSymbolSuffix* = (isi akhiran simbol broker Destination jika berbeda).
+     _Contoh 1:_ Source pakai *XAUUSD*, Destination pakai *XAUUSDm* -> isi InpSymbolSuffix = m
+     _Contoh 2:_ Source pakai *XAUUSD*, Destination pakai *XAUUSDc* -> isi InpSymbolSuffix = c
+     _Contoh 3:_ Source pakai *XAUUSD*, Destination pakai *XAUUSD.raw* -> isi InpSymbolSuffix = .raw
+
+4. *Filter & Fitur Penyalinan*:
+   - *InpCopyMarketPositions* = true (Menyalin order instan BUY/SELL).
+   - *InpCopyPendingOrders* = true (Menyalin Buy/Sell Limit & Stop).
+   - *InpCopySL* = true (Menyalin Stop Loss).
+   - *InpCopyTP* = true (Menyalin Take Profit).
+   - *InpCopyPartialClose* = true (Menyalin tutup sebagian secara proporsional).
+   - *InpSourceMagicFilter* = 0 (0 = salin semua transaksi manual maupun EA dari Source).
+
+5. *Keamanan Eksekusi*:
+   - *InpMaxSlippagePoints* = 30 (Batas toleransi selisih harga saat eksekusi).
+   - *InpMaxSpreadPoints* = 50 (Order ditahan jika spread broker Destination melebihi batas ini; isi 0 untuk menonaktifkan filter spread).
+   - *InpCopyMagicNumber* = 202611 (ID khusus EA ini di akun Destination).
+
+========================================
+*BAGIAN 5: PROSEDUR UJI COBA (TESTING)*
+========================================
+
+Sebelum menjalankan akun utama, lakukan tes singkat dengan lot terkecil (0.01):
+
+1. Buka 1 posisi *BUY 0.01* pada MT5 Source -> pastikan dalam hitungan milidetik posisi terbuka di MT5 Destination.
+2. Ubah *SL dan TP* di MT5 Source -> pastikan SL/TP di MT5 Destination otomatis ikut bergeser.
+3. Pasang 1 *Pending Order (Buy Limit)* di MT5 Source, ubah harganya, lalu hapus -> pastikan MT5 Destination mengikuti setiap perubahan tersebut.
+4. Tutup posisi di MT5 Source -> pastikan MT5 Destination ikut menutup posisi yang sama.
+
+========================================
+*BAGIAN 6: CATATAN PENTING & TROUBLESHOOTING*
+========================================
+
+- *Lokasi File Komunikasi Otomatis*:
+  Kedua EA berkomunikasi melalui folder bersama Windows:
+  C:\Users\<UserVPS>\AppData\Roaming\MetaQuotes\Terminal\Common\Files\YanaMikuCopier\
+  Jangan menghapus folder ini saat EA sedang berjalan.
+
+- *Keamanan Saat VPS / MT5 Restart*:
+  Sistem dilengkapi perlindungan Anti-Duplicate dan Crash Recovery. Jika salah satu MT5 tertutup atau VPS restart, EA tidak akan membuka ulang posisi yang sudah pernah disalin. Jika MT5 Source mati/disconnect, MT5 Destination akan menampilkan status STALE/OFFLINE dan tidak akan menutup posisi yang sedang berjalan.
+
+- *Akun Hedging vs Netting*:
+  Sangat disarankan menggunakan akun tipe *Hedging* pada Source dan Destination. Jika Destination menggunakan akun *Netting*, broker akan menggabungkan beberapa posisi pada pair yang sama menjadi 1 posisi rata-rata (peringatan akan muncul otomatis di layar chart).
+
+- *Solusi Jika Order Tidak Masuk ke Destination*:
+  1. Cek teks *Last Error* di pojok kiri atas chart MT5 Destination.
+  2. Pastikan ikon topi EA di pojok kanan atas chart berwarna biru/menyala (bukan abu-abu).
+  3. Pastikan nama simbol di Destination sudah aktif di Market Watch dan *InpSymbolSuffix* sudah benar.
+  4. Cek tab *Experts* di bagian bawah MT5 Destination untuk melihat detail pesan dari broker (seperti _Not enough money_ atau _Market closed_).

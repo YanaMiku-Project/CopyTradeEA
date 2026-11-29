@@ -1,0 +1,12 @@
+C:\Users\<Username>\AppData\Roaming\MetaQuotes\Terminal\
+├── <HASH_MT5_SOURCE>\
+│   └── MQL5\Experts\YanaMiku\SourceMonitor.mq5
+├── <HASH_MT5_DESTINATION>\
+│   └── MQL5\Experts\YanaMiku\TradeCopier.mq5
+└── Common\Files\YanaMikuCopier\
+    ├── snapshot.dat       (Kondisi terkini posisi & pending order Source)
+    ├── events.dat         (Jurnal antrean event transaksi yang belum di-ACK)
+    ├── mapping.dat        (Pemetaan permanen Source ID <-> Destination Ticket & Audit Event)
+    ├── status.dat         (Heartbeat, timestamp lokal, dan status terminal Source)
+    ├── ack.dat            (Konfirmasi event ID terakhir yang diproses Destination)
+    └── source_state.dat   (Baseline pemulihan restart internal SourceMonitor)
