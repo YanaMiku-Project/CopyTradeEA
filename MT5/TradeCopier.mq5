@@ -1,2174 +1,3299 @@
-#property copyright "YanaMiku Digital Solutions"
-#property link      "https://github.com/YanaMiku-BOTz"
-#property version   "1.00"
+//+------------------------------------------------------------------+
+//|                                                 TradeCopier.mq5  |
+//|        YanaMiku MT5 Local Trade Copier  -  DESTINATION EXECUTOR   |
+//+------------------------------------------------------------------+
+#property copyright   "YanaMiku"
+#property version     "1.00"
+#property description "Destination executor. Attach to the Destination MT5 (login with TRADING password)."
+#property description "Reads FILE_COMMON\\YanaMikuCopier\\ written by SourceMonitor and mirrors trades."
 
 #include <Trade\Trade.mqh>
 
-input bool   InpCopierEnabled       = true;
-input double InpLotMultiplier       = 1.0;
-input double InpFixedLot            = 0.0;
-input bool   InpCopySL              = true;
-input bool   InpCopyTP              = true;
-input bool   InpCopyPendingOrders   = true;
-input bool   InpCopyPartialClose    = true;
-input bool   InpCopyMarketPositions = true;
-input long   InpCopyMagicNumber     = 202611;
-input long   InpSourceMagicFilter   = 0;
-input string InpSymbolSuffix        = "";
-input string InpSymbolPrefix        = "";
-input int    InpSyncIntervalMs      = 100;
-input int    InpRetryIntervalMs     = 300;
-input int    InpMaxRetry            = 3;
-input int    InpMaxSlippagePoints   = 30;
-input int    InpMaxSpreadPoints     = 50;
-input bool   InpLogEnabled          = true;
+//--- protocol constants
+#define YM_FOLDER_NAME     "YanaMikuCopier"
+#define YM_FOLDER          "YanaMikuCopier\\"
+#define YM_PROTO_VERSION   1
 
-#define COPIER_FOLDER   "YanaMikuCopier"
-#define FILE_SNAPSHOT   "YanaMikuCopier\\snapshot.dat"
-#define FILE_EVENTS     "YanaMikuCopier\\events.dat"
-#define FILE_MAPPING    "YanaMikuCopier\\mapping.dat"
-#define FILE_STATUS     "YanaMikuCopier\\status.dat"
-#define FILE_ACK        "YanaMikuCopier\\ack.dat"
-#define PROTO_VERSION   "V1"
+#define YM_READ_OK         0
+#define YM_READ_MISSING    1
+#define YM_READ_EMPTY      2
+#define YM_READ_CORRUPT    3
+#define YM_READ_LOCKED     4
 
-struct SSrcPos
-{
-   long     posId;
-   ulong    ticket;
-   string   symbol;
-   int      type;
-   double   volume;
-   double   openPrice;
-   double   sl;
-   double   tp;
-   long     magic;
-   datetime openTime;
-   string   comment;
-};
+#define SRC_POS            0
+#define SRC_ORD            1
+#define DST_POS            0
+#define DST_ORD            1
+#define DST_NET            2
 
-struct SSrcOrd
-{
-   ulong    ticket;
-   string   symbol;
-   int      type;
-   double   volume;
-   double   priceOpen;
-   double   priceStopLimit;
-   double   sl;
-   double   tp;
-   int      typeTime;
-   datetime expiration;
-   long     magic;
-   datetime setupTime;
-   string   comment;
-};
+#define EV_PENDING         0
+#define EV_PROCESSING      1
+#define EV_SUCCESS         2
+#define EV_FAILED          3
 
-struct SSrcEvent
-{
-   long     eventId;
-   string   eventType;
-   long     sourceId;
-   string   symbol;
-   int      tradeType;
-   double   volume;
-   double   auxVolume;
-   double   price;
-   double   stopLimit;
-   double   sl;
-   double   tp;
-   int      typeTime;
-   datetime expiration;
-   long     magic;
-   datetime eventTime;
-   string   comment;
-};
+#define EX_OK              0
+#define EX_RETRY           1
+#define EX_FAIL            2
+#define EX_WAIT            3
 
-struct SMapRecord
-{
-   string   kind;
-   long     sourceId;
-   ulong    destTicket;
-   long     destPosId;
-   string   srcSymbol;
-   string   destSymbol;
-   int      direction;
-   double   srcVol;
-   double   destVol;
-   double   lastSL;
-   double   lastTP;
-   double   lastPrice;
-   string   status;
-   datetime updatedTime;
-};
+//--- inputs
+input bool   InpCopierEnabled        = true;       // Copier enabled (false = pause everything)
+input double InpLotMultiplier        = 1.0;        // Lot multiplier (used when Fixed Lot = 0)
+input double InpFixedLot             = 0.0;        // Fixed lot per Source position (0 = disabled)
+input bool   InpCopySL               = true;       // Copy Stop Loss
+input bool   InpCopyTP               = true;       // Copy Take Profit
+input bool   InpCopyPendingOrders    = true;       // Copy pending orders
+input bool   InpCopyPartialClose     = true;       // Copy partial closes
+input bool   InpCopyMarketPositions  = true;       // Copy market positions
+input long   InpCopyMagicNumber      = 20260101;   // Magic number used on Destination orders
+input long   InpSourceMagicFilter    = 0;          // Copy only this Source magic (0 = all)
+input string InpSymbolPrefix         = "";         // Destination symbol prefix
+input string InpSymbolSuffix         = "";         // Destination symbol suffix
+input string InpSourceStripPrefix    = "";         // Strip this prefix from Source symbol (optional)
+input string InpSourceStripSuffix    = "";         // Strip this suffix from Source symbol (optional)
+input int    InpSyncIntervalMs       = 250;        // Sync timer interval (ms)
+input int    InpRetryIntervalMs      = 1500;       // Retry interval (ms)
+input int    InpMaxRetry             = 5;          // Max retries per operation
+input int    InpMaxSlippagePoints    = 30;         // Max slippage (points)
+input int    InpMaxSpreadPoints      = 0;          // Max spread for market entries (points, 0 = off)
+input int    InpSourceTimeoutSec     = 15;         // Source heartbeat/snapshot timeout (seconds)
+input int    InpReconcileIntervalSec = 3;          // Reconciliation interval (seconds)
+input bool   InpReconcileClose       = true;       // Close Destination copies whose Source position vanished
+input bool   InpSyncExistingOnStart  = true;       // On a fresh start copy positions that already exist on Source
+input bool   InpResetOnSourceChange  = false;      // Reset mapping if Source account changes (never closes anything)
+input bool   InpLogEnabled           = true;       // Print detailed log
 
-struct SEventAudit
-{
-   long     eventId;
-   string   eventType;
-   long     sourceId;
-   string   status;
-   ulong    destTicket;
-   int      attempts;
-   datetime updatedTime;
-   string   message;
-};
+//--- data structures
+struct SSnapPos
+  {
+   ulong  ident;
+   ulong  ticket;
+   string symbol;
+   int    type;
+   double volume;
+   double priceOpen;
+   double sl;
+   double tp;
+   long   magic;
+   long   timeMsc;
+   ulong  origOrder;
+  };
 
-struct SSourceHealth
-{
-   bool     online;
-   bool     terminalConnected;
-   long     login;
-   long     marginMode;
-   int      posCount;
-   int      ordCount;
-   long     seqId;
-   long     lastEventId;
-   datetime heartbeatLocal;
-   string   statusLabel;
-};
+struct SSnapOrd
+  {
+   ulong  ticket;
+   string symbol;
+   int    type;
+   double volume;
+   double price;
+   double stopLimit;
+   double sl;
+   double tp;
+   long   magic;
+   long   timeSetup;
+   int    expType;
+   long   expGmt;
+  };
 
-CTrade        m_trade;
-SMapRecord    g_maps[];
-SEventAudit   g_audits[];
-SSourceHealth g_srcHealth;
+struct SEvent
+  {
+   ulong  seq;
+   long   gmt;
+   string type;
+   ulong  id;
+   ulong  id2;
+   string symbol;
+   int    otype;
+   double vol;
+   double vol2;
+   double price;
+   double price2;
+   double sl;
+   double tp;
+   long   magic;
+   int    expType;
+   long   expGmt;
+  };
 
-long     g_lastProcessedEventId = 0;
-long     g_lastSnapshotSeq      = 0;
-datetime g_lastSyncTime         = 0;
-datetime g_lastReconcileTime    = 0;
-int      g_successOps           = 0;
-int      g_failedOps            = 0;
-string   g_lastError            = "NONE";
-string   g_nettingWarning       = "";
-bool     g_isProcessing         = false;
+struct SMapRow
+  {
+   int    srcKind;
+   ulong  srcId;
+   int    dstKind;
+   ulong  dstTicket;
+   double srcVolInit;
+   double srcVolRef;
+   long   createdGmt;
+   string dstSymbol;
+   long   missSince;
+  };
 
-void LogMsg(const string msg)
-{
+struct SIntent
+  {
+   int    srcKind;
+   ulong  srcId;
+   long   srvTime;
+   string dstSymbol;
+   int    type;
+   double vol;
+  };
+
+struct SEvState
+  {
+   ulong  seq;
+   int    status;
+   int    tries;
+   long   nextTryMsc;
+  };
+
+struct SBackoff
+  {
+   string key;
+   int    tries;
+   long   nextMsc;
+  };
+
+struct SNetItem
+  {
+   string sym;
+   double desired;
+   int    cnt;
+   double sl;
+   double tp;
+   bool   slConflict;
+   bool   tpConflict;
+  };
+
+//--- globals
+CTrade   g_trade;
+
+SSnapPos g_sPos[];
+SSnapOrd g_sOrd[];
+SEvent   g_events[];
+SMapRow  g_map[];
+SIntent  g_intents[];
+SEvState g_evSt[];
+SBackoff g_bo[];
+
+long     g_login            = 0;
+string   g_server           = "";
+bool     g_netting          = false;
+ulong    g_startMs          = 0;
+string   g_session          = "";
+
+//--- source info
+bool     g_srcStatusOk      = false;
+bool     g_srcOnline        = false;
+bool     g_srcReliable      = false;
+long     g_srcHb            = 0;
+string   g_srcState         = "-";
+long     g_srcLogin         = 0;
+ulong    g_srcHead          = 0;
+ulong    g_srcSnapSeq       = 0;
+string   g_srcMsg           = "no data yet";
+ulong    g_lastBlindMs      = 0;
+ulong    g_lastBadReadMs    = 0;
+
+bool     g_snapValid        = false;
+ulong    g_snapSeq          = 0;
+ulong    g_snapLastSeq      = 0;
+long     g_snapGmt          = 0;
+long     g_snapLogin        = 0;
+string   g_snapServer       = "";
+string   g_snapErr          = "";
+
+bool     g_evValid          = false;
+ulong    g_evHead           = 0;
+string   g_evErr            = "";
+
+//--- destination state
+ulong    g_ackSeq           = 0;
+long     g_mapSrcLogin      = 0;
+bool     g_mapDirty         = false;
+bool     g_mapFresh         = true;
+bool     g_needBaseline     = false;
+bool     g_blocked          = false;
+string   g_blockMsg         = "";
+int      g_okOps            = 0;
+int      g_failOps          = 0;
+string   g_lastErr          = "";
+datetime g_lastSync         = 0;
+ulong    g_lastReconMs      = 0;
+ulong    g_lastStatusMs     = 0;
+ulong    g_lastCommentMs    = 0;
+string   g_state            = "STARTING";
+string   g_netWarn          = "";
+ulong    g_lastSeqSeen      = 0;
+bool     g_inCycle          = false;
+
+//+------------------------------------------------------------------+
+//| Generic helpers                                                  |
+//+------------------------------------------------------------------+
+void YM_Log(const string msg)
+  {
    if(InpLogEnabled)
-      Print("[YanaMiku-Copier] ", msg);
-}
+      Print("[DST] ", msg);
+  }
 
-void SetLastErrorMsg(const string err)
-{
-   g_lastError = err;
-   Print("[YanaMiku-Copier][ERROR] ", err);
-}
+void RecordFail(const string msg)
+  {
+   g_failOps++;
+   g_lastErr = msg;
+   Print("[DST] FAIL: ", msg);
+  }
 
-string SanitizeField(string text)
-{
-   StringReplace(text, "|", "_");
-   StringReplace(text, "\r", "");
-   StringReplace(text, "\n", "");
-   return text;
-}
+string YM_Trim(const string s)
+  {
+   string r = s;
+   StringTrimLeft(r);
+   StringTrimRight(r);
+   return r;
+  }
 
-uint ComputeChecksum(const string &lines[], int count)
-{
-   uint hash = 5381;
+string YM_Clean(const string s)
+  {
+   string r = s;
+   StringReplace(r, "|", "/");
+   StringReplace(r, "\r", " ");
+   StringReplace(r, "\n", " ");
+   return r;
+  }
+
+string YM_D(const double v)
+  {
+   return DoubleToString(v, 8);
+  }
+
+ulong YM_PU(const string s)
+  {
+   return (ulong)StringToInteger(s);
+  }
+
+double YM_PD(const string s)
+  {
+   return StringToDouble(s);
+  }
+
+string YM_ReadText(const int rc)
+  {
+   switch(rc)
+     {
+      case YM_READ_OK:      return "OK";
+      case YM_READ_MISSING: return "file missing";
+      case YM_READ_EMPTY:   return "file empty";
+      case YM_READ_CORRUPT: return "file corrupt/incomplete";
+      case YM_READ_LOCKED:  return "file locked";
+     }
+   return "unknown";
+  }
+
+void YM_HashAdd(uint &a, uint &b, const string s)
+  {
+   int n = StringLen(s);
+   for(int i = 0; i < n; i++)
+     {
+      a = (a + (uint)StringGetCharacter(s, i)) % 65521;
+      b = (b + a) % 65521;
+     }
+   a = (a + 10) % 65521;
+   b = (b + a) % 65521;
+  }
+
+bool YM_WriteFileAtomic(const string name, string &lines[], const int count)
+  {
+   string tmp = YM_FOLDER + name + ".tmp";
+   string dst = YM_FOLDER + name;
+   int h = FileOpen(tmp, FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_COMMON);
+   if(h == INVALID_HANDLE)
+     {
+      g_lastErr = "cannot open temp file " + tmp + " err=" + IntegerToString(GetLastError());
+      return false;
+     }
+   uint a = 1, b = 0;
    for(int i = 0; i < count; i++)
-   {
-      int len = StringLen(lines[i]);
-      for(int j = 0; j < len; j++)
-      {
-         ushort ch = StringGetCharacter(lines[i], j);
-         hash = ((hash << 5) + hash) + (uint)ch;
-      }
-   }
-   return hash;
-}
-
-bool EnsureCopierFolder()
-{
-   if(FileIsExist(COPIER_FOLDER, FILE_COMMON))
-      return true;
-   return FolderCreate(COPIER_FOLDER, FILE_COMMON);
-}
-
-bool AtomicWriteLines(const string targetFile, const string &payloadLines[], int payloadCount, const string headerTag)
-{
-   if(!EnsureCopierFolder())
-      return false;
-
-   string tmpFile = targetFile + ".tmp";
-   int handle = INVALID_HANDLE;
-
-   for(int attempt = 0; attempt < 10; attempt++)
-   {
-      handle = FileOpen(tmpFile, FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_COMMON);
-      if(handle != INVALID_HANDLE)
-         break;
-      Sleep(5);
-   }
-
-   if(handle == INVALID_HANDLE)
-      return false;
-
-   uint checksum = ComputeChecksum(payloadLines, payloadCount);
-   string header = StringFormat("HEADER|%s|%s|%d|%u", PROTO_VERSION, headerTag, payloadCount, checksum);
-   string footer = StringFormat("FOOTER|%s|%d|%u", PROTO_VERSION, payloadCount, checksum);
-
-   FileWriteString(handle, header + "\r\n");
-   for(int i = 0; i < payloadCount; i++)
-      FileWriteString(handle, payloadLines[i] + "\r\n");
-   FileWriteString(handle, footer + "\r\n");
-
-   FileFlush(handle);
-   FileClose(handle);
-
-   bool moved = false;
-   for(int attempt = 0; attempt < 20; attempt++)
-   {
-      if(FileMove(tmpFile, FILE_COMMON, targetFile, FILE_COMMON | FILE_REWRITE))
-      {
-         moved = true;
-         break;
-      }
-      Sleep(5);
-   }
-
-   if(!moved)
-   {
-      FileDelete(tmpFile, FILE_COMMON);
-      return false;
-   }
-
-   return true;
-}
-
-bool ReadValidatedLines(const string targetFile, string &payloadLines[], int &payloadCount)
-{
-   payloadCount = 0;
-   ArrayResize(payloadLines, 0);
-
-   if(!FileIsExist(targetFile, FILE_COMMON))
-      return false;
-
-   int handle = INVALID_HANDLE;
-   for(int attempt = 0; attempt < 10; attempt++)
-   {
-      handle = FileOpen(targetFile, FILE_READ | FILE_TXT | FILE_ANSI | FILE_COMMON | FILE_SHARE_READ);
-      if(handle != INVALID_HANDLE)
-         break;
-      Sleep(5);
-   }
-
-   if(handle == INVALID_HANDLE)
-      return false;
-
-   if(FileSize(handle) == 0)
-   {
-      FileClose(handle);
-      return false;
-   }
-
-   string rawLines[];
-   int rawCount = 0;
-
-   while(!FileIsEnding(handle))
-   {
-      string line = FileReadString(handle);
-      StringTrimRight(line);
-      if(StringLen(line) == 0)
-         continue;
-      ArrayResize(rawLines, rawCount + 1);
-      rawLines[rawCount] = line;
-      rawCount++;
-   }
-   FileClose(handle);
-
-   if(rawCount < 2)
-      return false;
-
-   string hCols[];
-   int hCount = StringSplit(rawLines[0], '|', hCols);
-   if(hCount < 5 || hCols[0] != "HEADER" || hCols[1] != PROTO_VERSION)
-      return false;
-
-   int expectedCount = (int)StringToInteger(hCols[3]);
-   uint expectedHash = (uint)StringToInteger(hCols[4]);
-
-   string fCols[];
-   int fCount = StringSplit(rawLines[rawCount - 1], '|', fCols);
-   if(fCount < 4 || fCols[0] != "FOOTER" || fCols[1] != PROTO_VERSION)
-      return false;
-
-   int footerCount = (int)StringToInteger(fCols[2]);
-   uint footerHash = (uint)StringToInteger(fCols[3]);
-
-   if(expectedCount != footerCount || expectedHash != footerHash)
-      return false;
-
-   if(rawCount - 2 != expectedCount)
-      return false;
-
-   ArrayResize(payloadLines, expectedCount);
-   for(int i = 0; i < expectedCount; i++)
-      payloadLines[i] = rawLines[i + 1];
-
-   uint actualHash = ComputeChecksum(payloadLines, expectedCount);
-   if(actualHash != expectedHash)
-   {
-      ArrayResize(payloadLines, 0);
-      return false;
-   }
-
-   payloadCount = expectedCount;
-   return true;
-}
-
-bool IsNettingAccount()
-{
-   long mode = AccountInfoInteger(ACCOUNT_MARGIN_MODE);
-   return (mode == ACCOUNT_MARGIN_MODE_RETAIL_NETTING || mode == ACCOUNT_MARGIN_MODE_EXCHANGE);
-}
-
-int FindMapIndex(const string kind, long sourceId)
-{
-   int total = ArraySize(g_maps);
-   for(int i = 0; i < total; i++)
-   {
-      if(g_maps[i].kind == kind && g_maps[i].sourceId == sourceId)
-         return i;
-   }
-   return -1;
-}
-
-int FindAuditIndex(long eventId)
-{
-   int total = ArraySize(g_audits);
-   for(int i = 0; i < total; i++)
-   {
-      if(g_audits[i].eventId == eventId)
-         return i;
-   }
-   return -1;
-}
-
-void PruneOldAudits()
-{
-   int total = ArraySize(g_audits);
-   if(total <= 500)
-      return;
-
-   int keepFrom = total - 300;
-   SEventAudit trimmed[];
-   int newCount = total - keepFrom;
-   ArrayResize(trimmed, newCount);
-   for(int i = 0; i < newCount; i++)
-      trimmed[i] = g_audits[keepFrom + i];
-
-   ArrayResize(g_audits, newCount);
-   for(int i = 0; i < newCount; i++)
-      g_audits[i] = trimmed[i];
-}
-
-bool SaveMappingAndAudit()
-{
-   PruneOldAudits();
-   int mapCount = ArraySize(g_maps);
-   int audCount = ArraySize(g_audits);
-   int totalLines = 1 + mapCount + audCount;
-
-   string lines[];
-   ArrayResize(lines, totalLines);
-
-   lines[0] = StringFormat("META|%I64d|%I64d|%I64d|%d|%d",
-      AccountInfoInteger(ACCOUNT_LOGIN),
-      (long)TimeLocal(),
-      g_lastProcessedEventId,
-      g_successOps,
-      g_failedOps);
-
-   int idx = 1;
-   for(int i = 0; i < mapCount; i++)
-   {
-      lines[idx] = StringFormat("MAP|%s|%I64d|%I64u|%I64d|%s|%s|%d|%.8f|%.8f|%.8f|%.8f|%.8f|%s|%I64d",
-         g_maps[i].kind,
-         g_maps[i].sourceId,
-         g_maps[i].destTicket,
-         g_maps[i].destPosId,
-         g_maps[i].srcSymbol,
-         g_maps[i].destSymbol,
-         g_maps[i].direction,
-         g_maps[i].srcVol,
-         g_maps[i].destVol,
-         g_maps[i].lastSL,
-         g_maps[i].lastTP,
-         g_maps[i].lastPrice,
-         g_maps[i].status,
-         (long)g_maps[i].updatedTime);
-      idx++;
-   }
-
-   for(int i = 0; i < audCount; i++)
-   {
-      lines[idx] = StringFormat("EVT|%I64d|%s|%I64d|%s|%I64u|%d|%I64d|%s",
-         g_audits[i].eventId,
-         g_audits[i].eventType,
-         g_audits[i].sourceId,
-         g_audits[i].status,
-         g_audits[i].destTicket,
-         g_audits[i].attempts,
-         (long)g_audits[i].updatedTime,
-         SanitizeField(g_audits[i].message));
-      idx++;
-   }
-
-   return AtomicWriteLines(FILE_MAPPING, lines, totalLines, "MAPPING");
-}
-
-void LoadMappingAndAudit()
-{
-   ArrayResize(g_maps, 0);
-   ArrayResize(g_audits, 0);
-
-   string lines[];
-   int count = 0;
-   if(!ReadValidatedLines(FILE_MAPPING, lines, count))
-      return;
-
-   long savedLogin = 0;
-   int mapIdx = 0;
-   int audIdx = 0;
-
-   for(int i = 0; i < count; i++)
-   {
-      string cols[];
-      int c = StringSplit(lines[i], '|', cols);
-      if(c < 2)
-         continue;
-
-      if(cols[0] == "META" && c >= 6)
-      {
-         savedLogin             = StringToInteger(cols[1]);
-         g_lastProcessedEventId = StringToInteger(cols[3]);
-         g_successOps           = (int)StringToInteger(cols[4]);
-         g_failedOps            = (int)StringToInteger(cols[5]);
-      }
-      else if(cols[0] == "MAP" && c >= 15)
-      {
-         ArrayResize(g_maps, mapIdx + 1);
-         g_maps[mapIdx].kind        = cols[1];
-         g_maps[mapIdx].sourceId    = StringToInteger(cols[2]);
-         g_maps[mapIdx].destTicket  = (ulong)StringToInteger(cols[3]);
-         g_maps[mapIdx].destPosId   = StringToInteger(cols[4]);
-         g_maps[mapIdx].srcSymbol   = cols[5];
-         g_maps[mapIdx].destSymbol  = cols[6];
-         g_maps[mapIdx].direction   = (int)StringToInteger(cols[7]);
-         g_maps[mapIdx].srcVol      = StringToDouble(cols[8]);
-         g_maps[mapIdx].destVol     = StringToDouble(cols[9]);
-         g_maps[mapIdx].lastSL      = StringToDouble(cols[10]);
-         g_maps[mapIdx].lastTP      = StringToDouble(cols[11]);
-         g_maps[mapIdx].lastPrice   = StringToDouble(cols[12]);
-         g_maps[mapIdx].status      = cols[13];
-         g_maps[mapIdx].updatedTime = (datetime)StringToInteger(cols[14]);
-         mapIdx++;
-      }
-      else if(cols[0] == "EVT" && c >= 9)
-      {
-         ArrayResize(g_audits, audIdx + 1);
-         g_audits[audIdx].eventId     = StringToInteger(cols[1]);
-         g_audits[audIdx].eventType   = cols[2];
-         g_audits[audIdx].sourceId    = StringToInteger(cols[3]);
-         g_audits[audIdx].status      = cols[4];
-         g_audits[audIdx].destTicket  = (ulong)StringToInteger(cols[5]);
-         g_audits[audIdx].attempts    = (int)StringToInteger(cols[6]);
-         g_audits[audIdx].updatedTime = (datetime)StringToInteger(cols[7]);
-         g_audits[audIdx].message     = cols[8];
-         audIdx++;
-      }
-   }
-
-   if(savedLogin != 0 && savedLogin != AccountInfoInteger(ACCOUNT_LOGIN))
-   {
-      ArrayResize(g_maps, 0);
-      ArrayResize(g_audits, 0);
-      g_lastProcessedEventId = 0;
-   }
-}
-
-void UpsertMap(const string kind, long sourceId, ulong destTicket, long destPosId,
-               const string srcSym, const string destSym, int dir,
-               double srcVol, double destVol, double sl, double tp, double price, const string status)
-{
-   int idx = FindMapIndex(kind, sourceId);
-   if(idx < 0)
-   {
-      idx = ArraySize(g_maps);
-      ArrayResize(g_maps, idx + 1);
-   }
-
-   g_maps[idx].kind        = kind;
-   g_maps[idx].sourceId    = sourceId;
-   g_maps[idx].destTicket  = destTicket;
-   g_maps[idx].destPosId   = destPosId;
-   g_maps[idx].srcSymbol   = srcSym;
-   g_maps[idx].destSymbol  = destSym;
-   g_maps[idx].direction   = dir;
-   g_maps[idx].srcVol      = srcVol;
-   g_maps[idx].destVol     = destVol;
-   g_maps[idx].lastSL      = sl;
-   g_maps[idx].lastTP      = tp;
-   g_maps[idx].lastPrice   = price;
-   g_maps[idx].status      = status;
-   g_maps[idx].updatedTime = TimeLocal();
-}
-
-void UpsertAudit(long eventId, const string evType, long sourceId, const string status,
-                 ulong destTicket, int attempts, const string msg)
-{
-   int idx = FindAuditIndex(eventId);
-   if(idx < 0)
-   {
-      idx = ArraySize(g_audits);
-      ArrayResize(g_audits, idx + 1);
-   }
-
-   g_audits[idx].eventId     = eventId;
-   g_audits[idx].eventType   = evType;
-   g_audits[idx].sourceId    = sourceId;
-   g_audits[idx].status      = status;
-   g_audits[idx].destTicket  = destTicket;
-   g_audits[idx].attempts    = attempts;
-   g_audits[idx].updatedTime = TimeLocal();
-   g_audits[idx].message     = msg;
-}
-
-void WriteAck(long confirmedEventId)
-{
-   if(confirmedEventId <= 0)
-      return;
-   string lines[];
-   ArrayResize(lines, 1);
-   lines[0] = StringFormat("ACK|%I64d|%I64d|%I64d",
-      confirmedEventId,
-      (long)TimeLocal(),
-      AccountInfoInteger(ACCOUNT_LOGIN));
-   AtomicWriteLines(FILE_ACK, lines, 1, "ACK");
-}
-
-bool TrySelectSymbol(const string sym)
-{
-   if(StringLen(sym) == 0)
-      return false;
-   if(SymbolSelect(sym, true))
-   {
-      long mode = SymbolInfoInteger(sym, SYMBOL_TRADE_MODE);
-      if(mode != SYMBOL_TRADE_MODE_DISABLED)
+     {
+      YM_HashAdd(a, b, lines[i]);
+      FileWriteString(h, lines[i] + "\r\n");
+     }
+   uint chk = (b << 16) | a;
+   FileWriteString(h, "END|" + IntegerToString(count) + "|" + (string)chk + "\r\n");
+   FileFlush(h);
+   FileClose(h);
+   for(int t = 0; t < 5; t++)
+     {
+      if(FileMove(tmp, FILE_COMMON, dst, FILE_REWRITE | FILE_COMMON))
          return true;
-   }
+      Sleep(10);
+     }
+   g_lastErr = "FileMove failed for " + dst + " err=" + IntegerToString(GetLastError());
    return false;
-}
+  }
 
-string StripCommonSuffix(const string sym)
-{
-   string suffixes[] = {".raw", ".pro", ".ecn", ".std", ".i", ".m", ".c", "_i", "m", "c"};
-   int count = ArraySize(suffixes);
-   int symLen = StringLen(sym);
+int YM_ReadFileLines(const string name, string &lines[])
+  {
+   ArrayResize(lines, 0);
+   string path = YM_FOLDER + name;
+   if(!FileIsExist(path, FILE_COMMON))
+      return YM_READ_MISSING;
+   int h = INVALID_HANDLE;
+   for(int t = 0; t < 4; t++)
+     {
+      h = FileOpen(path, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_COMMON);
+      if(h != INVALID_HANDLE)
+         break;
+      Sleep(5);
+     }
+   if(h == INVALID_HANDLE)
+      return YM_READ_LOCKED;
+   int cnt = 0;
+   string endLine = "";
+   uint a = 1, b = 0;
+   bool any = false;
+   while(!FileIsEnding(h))
+     {
+      string s = YM_Trim(FileReadString(h));
+      if(StringLen(s) == 0)
+         continue;
+      any = true;
+      if(StringSubstr(s, 0, 4) == "END|")
+        {
+         endLine = s;
+         break;
+        }
+      YM_HashAdd(a, b, s);
+      ArrayResize(lines, cnt + 1, 256);
+      lines[cnt] = s;
+      cnt++;
+     }
+   FileClose(h);
+   if(!any)
+      return YM_READ_EMPTY;
+   if(endLine == "")
+     {
+      ArrayResize(lines, 0);
+      return YM_READ_CORRUPT;
+     }
+   string e[];
+   if(StringSplit(endLine, '|', e) < 3)
+     {
+      ArrayResize(lines, 0);
+      return YM_READ_CORRUPT;
+     }
+   uint chk = (b << 16) | a;
+   if((int)StringToInteger(e[1]) != cnt || e[2] != (string)chk)
+     {
+      ArrayResize(lines, 0);
+      return YM_READ_CORRUPT;
+     }
+   if(cnt == 0)
+      return YM_READ_EMPTY;
+   return YM_READ_OK;
+  }
 
-   for(int i = 0; i < count; i++)
-   {
-      int sLen = StringLen(suffixes[i]);
-      if(symLen > sLen + 4)
-      {
-         string tail = StringSubstr(sym, symLen - sLen, sLen);
-         if(tail == suffixes[i])
-            return StringSubstr(sym, 0, symLen - sLen);
-      }
-   }
-   return sym;
-}
+int YM_ParseHeader(const string line, const string type, string &parts[])
+  {
+   int n = StringSplit(line, '|', parts);
+   if(n < 4 || parts[0] != "YMC")
+      return -1;
+   if((int)StringToInteger(parts[1]) != YM_PROTO_VERSION)
+      return -2;
+   if(parts[2] != type)
+      return -3;
+   return 0;
+  }
 
-string ResolveDestinationSymbol(const string srcSymbol)
-{
-   string directMapped = InpSymbolPrefix + srcSymbol + InpSymbolSuffix;
-   if(TrySelectSymbol(directMapped))
-      return directMapped;
+long YM_ServerOffsetSec()
+  {
+   double off = (double)((long)TimeTradeServer() - (long)TimeGMT());
+   return (long)(MathRound(off / 900.0) * 900.0);
+  }
 
-   string base = StripCommonSuffix(srcSymbol);
-   string baseMapped = InpSymbolPrefix + base + InpSymbolSuffix;
-   if(TrySelectSymbol(baseMapped))
-      return baseMapped;
+bool YM_PositionClosedInHistory(const ulong ident)
+  {
+   if(!HistorySelectByPosition((long)ident))
+      return false;
+   int total = HistoryDealsTotal();
+   double inV = 0.0, outV = 0.0;
+   bool inout = false;
+   for(int i = 0; i < total; i++)
+     {
+      ulong dt = HistoryDealGetTicket(i);
+      if(dt == 0)
+         continue;
+      ENUM_DEAL_ENTRY en = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(dt, DEAL_ENTRY);
+      double v = HistoryDealGetDouble(dt, DEAL_VOLUME);
+      if(en == DEAL_ENTRY_IN)
+         inV += v;
+      else
+         if(en == DEAL_ENTRY_OUT || en == DEAL_ENTRY_OUT_BY)
+            outV += v;
+         else
+            if(en == DEAL_ENTRY_INOUT)
+               inout = true;
+     }
+   if(inout)
+      return true;
+   return (inV > 0.0 && outV >= inV - 0.0000001);
+  }
 
-   if(TrySelectSymbol(srcSymbol))
-      return srcSymbol;
+//+------------------------------------------------------------------+
+//| Tags (idempotency marker stored in order/position comment)       |
+//+------------------------------------------------------------------+
+string MakeTag(const int kind, const ulong id)
+  {
+   return "YM" + (kind == SRC_POS ? "P" : "O") + (string)id;
+  }
 
-   return "";
-}
-
-double NormalizeVolume(const string sym, double rawVol)
-{
-   double minVol  = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
-   double maxVol  = SymbolInfoDouble(sym, SYMBOL_VOLUME_MAX);
-   double stepVol = SymbolInfoDouble(sym, SYMBOL_VOLUME_STEP);
-
-   if(stepVol <= 0.0)
-      stepVol = 0.01;
-   if(minVol <= 0.0)
-      minVol = stepVol;
-   if(maxVol <= 0.0)
-      maxVol = 100.0;
-
-   double steps = MathRound(rawVol / stepVol);
-   double normVol = steps * stepVol;
-
-   if(normVol < minVol)
-      normVol = minVol;
-   if(normVol > maxVol)
-      normVol = maxVol;
-
-   int digits = 2;
-   if(stepVol >= 1.0)
-      digits = 0;
-   else if(stepVol >= 0.1)
-      digits = 1;
-   else if(stepVol >= 0.01)
-      digits = 2;
+bool ParseTag(const string cmt, int &kind, ulong &id)
+  {
+   int p = StringFind(cmt, "YM");
+   if(p < 0)
+      return false;
+   int len = StringLen(cmt);
+   if(len < p + 4)
+      return false;
+   ushort c = StringGetCharacter(cmt, p + 2);
+   if(c == 'P')
+      kind = SRC_POS;
    else
-      digits = 3;
-
-   return NormalizeDouble(normVol, digits);
-}
-
-double CalculateDestinationVolume(const string destSym, double srcVol)
-{
-   double raw = (InpFixedLot > 0.0) ? InpFixedLot : (srcVol * InpLotMultiplier);
-   return NormalizeVolume(destSym, raw);
-}
-
-ENUM_ORDER_TYPE_FILLING GetBrokerFillingMode(const string sym)
-{
-   long filling = SymbolInfoInteger(sym, SYMBOL_FILLING_MODE);
-   if((filling & SYMBOL_FILLING_FOK) == SYMBOL_FILLING_FOK)
-      return ORDER_FILLING_FOK;
-   if((filling & SYMBOL_FILLING_IOC) == SYMBOL_FILLING_IOC)
-      return ORDER_FILLING_IOC;
-   return ORDER_FILLING_RETURN;
-}
-
-bool CheckSpreadValid(const string sym)
-{
-   if(InpMaxSpreadPoints <= 0)
-      return true;
-   long spread = SymbolInfoInteger(sym, SYMBOL_SPREAD);
-   if(spread > InpMaxSpreadPoints)
-   {
-      SetLastErrorMsg(StringFormat("Spread too high on %s: %I64d > %d", sym, spread, InpMaxSpreadPoints));
+      if(c == 'O')
+         kind = SRC_ORD;
+      else
+         return false;
+   ulong v = 0;
+   int digits = 0;
+   for(int i = p + 3; i < len; i++)
+     {
+      ushort d = StringGetCharacter(cmt, i);
+      if(d < '0' || d > '9')
+         break;
+      v = v * 10 + (ulong)(d - '0');
+      digits++;
+     }
+   if(digits == 0)
       return false;
-   }
+   id = v;
    return true;
-}
+  }
 
-bool CheckSymbolTradePermission(const string sym, bool isBuy)
-{
+//+------------------------------------------------------------------+
+//| Symbol / volume / price helpers                                  |
+//+------------------------------------------------------------------+
+string MapSymbol(const string src)
+  {
+   string s = src;
+   int lp = StringLen(InpSourceStripPrefix);
+   int ls = StringLen(InpSourceStripSuffix);
+   if(lp > 0 && StringFind(s, InpSourceStripPrefix) == 0)
+      s = StringSubstr(s, lp);
+   if(ls > 0 && StringLen(s) >= ls && StringSubstr(s, StringLen(s) - ls) == InpSourceStripSuffix)
+      s = StringSubstr(s, 0, StringLen(s) - ls);
+   return InpSymbolPrefix + s + InpSymbolSuffix;
+  }
+
+bool PrepareSymbol(const string sym, string &why)
+  {
+   if(!SymbolSelect(sym, true))
+     {
+      why = "symbol not available on Destination: " + sym;
+      return false;
+     }
    long mode = SymbolInfoInteger(sym, SYMBOL_TRADE_MODE);
-   if(mode == SYMBOL_TRADE_MODE_DISABLED || mode == SYMBOL_TRADE_MODE_CLOSEONLY)
+   if(mode == SYMBOL_TRADE_MODE_DISABLED)
+     {
+      why = "trading disabled for " + sym;
       return false;
-   if(isBuy && mode == SYMBOL_TRADE_MODE_SHORTONLY)
+     }
+   if(SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN) <= 0.0)
+     {
+      why = "invalid volume specification for " + sym;
       return false;
-   if(!isBuy && mode == SYMBOL_TRADE_MODE_LONGONLY)
-      return false;
+     }
    return true;
-}
+  }
 
-void SanitizeStopsForMarket(const string sym, bool isBuy, double refPrice, double &sl, double &tp)
-{
-   int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
-   double pt = SymbolInfoDouble(sym, SYMBOL_POINT);
-   long stopsLevel = SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL);
-   double minDist = (double)stopsLevel * pt;
+bool TradeModeAllows(const string sym, const bool isBuy)
+  {
+   long m = SymbolInfoInteger(sym, SYMBOL_TRADE_MODE);
+   if(m == SYMBOL_TRADE_MODE_FULL)
+      return true;
+   if(m == SYMBOL_TRADE_MODE_LONGONLY)
+      return isBuy;
+   if(m == SYMBOL_TRADE_MODE_SHORTONLY)
+      return !isBuy;
+   return false;
+  }
 
-   if(sl > 0.0)
-   {
-      sl = NormalizeDouble(sl, digits);
-      if(isBuy && (refPrice - sl) < minDist)
-         sl = NormalizeDouble(refPrice - minDist - pt, digits);
-      if(!isBuy && (sl - refPrice) < minDist)
-         sl = NormalizeDouble(refPrice + minDist + pt, digits);
-   }
+int VolDigits(const double step)
+  {
+   int d = 0;
+   double s = step;
+   while(d < 8 && MathAbs(s - MathRound(s)) > 1e-9)
+     {
+      s *= 10.0;
+      d++;
+     }
+   return d;
+  }
 
-   if(tp > 0.0)
-   {
-      tp = NormalizeDouble(tp, digits);
-      if(isBuy && (tp - refPrice) < minDist)
-         tp = NormalizeDouble(refPrice + minDist + pt, digits);
-      if(!isBuy && (refPrice - tp) < minDist)
-         tp = NormalizeDouble(refPrice - minDist - pt, digits);
-   }
-}
+double NormVolume(const string sym, const double v, const bool raiseToMin)
+  {
+   double step = SymbolInfoDouble(sym, SYMBOL_VOLUME_STEP);
+   double vmin = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
+   if(step <= 0.0)
+      step = vmin;
+   if(step <= 0.0 || vmin <= 0.0 || v <= 0.0)
+      return 0.0;
+   double r = MathRound(v / step) * step;
+   r = NormalizeDouble(r, VolDigits(step));
+   if(r < vmin - 1e-9)
+     {
+      if(raiseToMin)
+         return vmin;
+      return 0.0;
+     }
+   return r;
+  }
 
-bool IsFreezeLevelViolated(const string sym, double refPrice, double currentSL, double currentTP)
-{
-   long freezeLevel = SymbolInfoInteger(sym, SYMBOL_TRADE_FREEZE_LEVEL);
-   if(freezeLevel <= 0)
+double DesiredRawVol(const double srcVol, const double srcVolInit)
+  {
+   if(InpFixedLot > 0.0)
+     {
+      double ratio = (srcVolInit > 0.0) ? srcVol / srcVolInit : 1.0;
+      return InpFixedLot * ratio;
+     }
+   return srcVol * InpLotMultiplier;
+  }
+
+double SymPoint(const string sym)
+  {
+   double p = SymbolInfoDouble(sym, SYMBOL_POINT);
+   return (p > 0.0) ? p : 0.00001;
+  }
+
+double TickSize(const string sym)
+  {
+   double t = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_SIZE);
+   return (t > 0.0) ? t : SymPoint(sym);
+  }
+
+double NormPrice(const string sym, const double price)
+  {
+   if(price <= 0.0)
+      return 0.0;
+   double ts = TickSize(sym);
+   int dg = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+   return NormalizeDouble(MathRound(price / ts) * ts, dg);
+  }
+
+bool PriceEq(const string sym, const double a, const double b)
+  {
+   return (MathAbs(a - b) < TickSize(sym) * 0.5);
+  }
+
+//--- stops-level validation for a market position
+bool PositionStopsOk(const string sym, const int ptype, const double sl, const double tp, string &why)
+  {
+   double pt  = SymPoint(sym);
+   double lvl = (double)SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL) * pt;
+   double bid = SymbolInfoDouble(sym, SYMBOL_BID);
+   double ask = SymbolInfoDouble(sym, SYMBOL_ASK);
+   double h   = pt * 0.5;
+   if(bid <= 0.0 || ask <= 0.0)
+     {
+      why = "no quote for " + sym;
       return false;
+     }
+   if(ptype == POSITION_TYPE_BUY)
+     {
+      if(sl > 0.0 && !(bid - sl >= lvl - h))
+        {
+         why = "SL violates stops level";
+         return false;
+        }
+      if(tp > 0.0 && !(tp - bid >= lvl - h))
+        {
+         why = "TP violates stops level";
+         return false;
+        }
+     }
+   else
+     {
+      if(sl > 0.0 && !(sl - ask >= lvl - h))
+        {
+         why = "SL violates stops level";
+         return false;
+        }
+      if(tp > 0.0 && !(ask - tp >= lvl - h))
+        {
+         why = "TP violates stops level";
+         return false;
+        }
+     }
+   return true;
+  }
 
-   double pt = SymbolInfoDouble(sym, SYMBOL_POINT);
-   double minFreeze = (double)freezeLevel * pt;
-
-   if(currentSL > 0.0 && MathAbs(refPrice - currentSL) < minFreeze)
-      return true;
-   if(currentTP > 0.0 && MathAbs(refPrice - currentTP) < minFreeze)
-      return true;
-
-   return false;
-}
-
-string BuildOrderComment(long eventId, long sourceId)
-{
-   string raw = StringFormat("YMC_%I64d_%I64d", eventId, sourceId);
-   if(StringLen(raw) > 31)
-      raw = StringSubstr(raw, 0, 31);
-   return raw;
-}
-
-bool FindLivePositionByCommentOrId(const string tagComment, long targetPosId, ulong &outTicket, long &outPosId, double &outVol)
-{
-   int total = PositionsTotal();
-   for(int i = 0; i < total; i++)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0 || !PositionSelectByTicket(ticket))
-         continue;
-
-      long magic = PositionGetInteger(POSITION_MAGIC);
-      if(magic != InpCopyMagicNumber)
-         continue;
-
-      long posId = PositionGetInteger(POSITION_IDENTIFIER);
-      string cmt = PositionGetString(POSITION_COMMENT);
-
-      if((targetPosId > 0 && posId == targetPosId) || (StringLen(tagComment) > 0 && cmt == tagComment))
-      {
-         outTicket = ticket;
-         outPosId  = posId;
-         outVol    = PositionGetDouble(POSITION_VOLUME);
-         return true;
-      }
-   }
-   return false;
-}
-
-bool FindLiveOrderByComment(const string tagComment, ulong &outTicket)
-{
-   int total = OrdersTotal();
-   for(int i = 0; i < total; i++)
-   {
-      ulong ticket = OrderGetTicket(i);
-      if(ticket == 0 || !OrderSelect(ticket))
-         continue;
-
-      if(OrderGetInteger(ORDER_MAGIC) != InpCopyMagicNumber)
-         continue;
-
-      if(OrderGetString(ORDER_COMMENT) == tagComment)
-      {
-         outTicket = ticket;
-         return true;
-      }
-   }
-   return false;
-}
-
-bool FindDealInHistoryByComment(const string tagComment, ulong &outOrderTicket, long &outPosId)
-{
-   datetime fromTime = TimeCurrent() - 86400;
-   if(!HistorySelect(fromTime, TimeCurrent() + 3600))
+//--- freeze-level check for modifying existing SL/TP of a position
+bool PositionFrozen(const string sym, const int ptype, const double oldSL, const double oldTP)
+  {
+   double pt = SymPoint(sym);
+   double fr = (double)SymbolInfoInteger(sym, SYMBOL_TRADE_FREEZE_LEVEL) * pt;
+   if(fr <= 0.0)
       return false;
-
-   int deals = HistoryDealsTotal();
-   for(int i = deals - 1; i >= 0; i--)
-   {
-      ulong dealTicket = HistoryDealGetTicket(i);
-      if(dealTicket == 0)
-         continue;
-      if(HistoryDealGetInteger(dealTicket, DEAL_MAGIC) != InpCopyMagicNumber)
-         continue;
-      if(HistoryDealGetString(dealTicket, DEAL_COMMENT) == tagComment)
-      {
-         outOrderTicket = (ulong)HistoryDealGetInteger(dealTicket, DEAL_ORDER);
-         outPosId       = HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID);
+   double bid = SymbolInfoDouble(sym, SYMBOL_BID);
+   double ask = SymbolInfoDouble(sym, SYMBOL_ASK);
+   if(ptype == POSITION_TYPE_BUY)
+     {
+      if(oldTP > 0.0 && oldTP - bid <= fr)
          return true;
-      }
-   }
+      if(oldSL > 0.0 && bid - oldSL <= fr)
+         return true;
+     }
+   else
+     {
+      if(oldTP > 0.0 && ask - oldTP <= fr)
+         return true;
+      if(oldSL > 0.0 && oldSL - ask <= fr)
+         return true;
+     }
    return false;
-}
+  }
 
-bool ResolveExecutedPosition(ulong resultOrder, ulong resultDeal, const string tagComment,
-                             const string destSym, int dir, ulong &outTicket, long &outPosId)
-{
-   outTicket = 0;
-   outPosId  = 0;
+bool IsBuyOrderType(const int otype)
+  {
+   return (otype == ORDER_TYPE_BUY_LIMIT || otype == ORDER_TYPE_BUY_STOP || otype == ORDER_TYPE_BUY_STOP_LIMIT);
+  }
 
-   if(resultDeal > 0 && HistoryDealSelect(resultDeal))
-      outPosId = HistoryDealGetInteger(resultDeal, DEAL_POSITION_ID);
+bool PendingPriceOk(const string sym, const int otype, const double price, const double stopLimit, string &why)
+  {
+   double pt  = SymPoint(sym);
+   double lvl = (double)SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL) * pt;
+   double bid = SymbolInfoDouble(sym, SYMBOL_BID);
+   double ask = SymbolInfoDouble(sym, SYMBOL_ASK);
+   double h   = pt * 0.5;
+   bool ok = false;
+   if(bid <= 0.0 || ask <= 0.0)
+     {
+      why = "no quote for " + sym;
+      return false;
+     }
+   switch(otype)
+     {
+      case ORDER_TYPE_BUY_LIMIT:
+         ok = (ask - price >= lvl - h);
+         break;
+      case ORDER_TYPE_SELL_LIMIT:
+         ok = (price - bid >= lvl - h);
+         break;
+      case ORDER_TYPE_BUY_STOP:
+         ok = (price - ask >= lvl - h);
+         break;
+      case ORDER_TYPE_SELL_STOP:
+         ok = (bid - price >= lvl - h);
+         break;
+      case ORDER_TYPE_BUY_STOP_LIMIT:
+         ok = (price - ask >= lvl - h) && stopLimit > 0.0 && stopLimit < price;
+         break;
+      case ORDER_TYPE_SELL_STOP_LIMIT:
+         ok = (bid - price >= lvl - h) && stopLimit > price;
+         break;
+      default:
+         ok = false;
+         break;
+     }
+   if(!ok)
+      why = "pending price violates stops level / market side";
+   return ok;
+  }
 
-   if(outPosId == 0 && resultOrder > 0)
-      outPosId = (long)resultOrder;
+//--- SL/TP of a pending order relative to its price (stop-limit: relative to the limit price)
+bool PendingStopsOk(const string sym, const int otype, const double price, const double stopLimit, const double sl, const double tp)
+  {
+   double pt  = SymPoint(sym);
+   double lvl = (double)SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL) * pt;
+   double h   = pt * 0.5;
+   double ref = price;
+   if(otype == ORDER_TYPE_BUY_STOP_LIMIT || otype == ORDER_TYPE_SELL_STOP_LIMIT)
+      ref = stopLimit;
+   if(IsBuyOrderType(otype))
+     {
+      if(sl > 0.0 && !(ref - sl >= lvl - h))
+         return false;
+      if(tp > 0.0 && !(tp - ref >= lvl - h))
+         return false;
+     }
+   else
+     {
+      if(sl > 0.0 && !(sl - ref >= lvl - h))
+         return false;
+      if(tp > 0.0 && !(ref - tp >= lvl - h))
+         return false;
+     }
+   return true;
+  }
 
-   double dummyVol = 0.0;
-   if(FindLivePositionByCommentOrId(tagComment, outPosId, outTicket, outPosId, dummyVol))
+//--- freeze check for an existing pending order (modify / delete). Order must be selected.
+bool PendingFrozenSelected()
+  {
+   string sym = OrderGetString(ORDER_SYMBOL);
+   double fr = (double)SymbolInfoInteger(sym, SYMBOL_TRADE_FREEZE_LEVEL) * SymPoint(sym);
+   if(fr <= 0.0)
+      return false;
+   int otype = (int)OrderGetInteger(ORDER_TYPE);
+   double price = OrderGetDouble(ORDER_PRICE_OPEN);
+   double ref = IsBuyOrderType(otype) ? SymbolInfoDouble(sym, SYMBOL_ASK) : SymbolInfoDouble(sym, SYMBOL_BID);
+   return (MathAbs(ref - price) <= fr);
+  }
+
+void AdaptExpiration(const string sym, const int srcType, const long srcExpGmt, ENUM_ORDER_TYPE_TIME &ttype, datetime &expTime)
+  {
+   long flags = SymbolInfoInteger(sym, SYMBOL_EXPIRATION_MODE);
+   bool aGTC  = ((flags & SYMBOL_EXPIRATION_GTC) != 0);
+   bool aDay  = ((flags & SYMBOL_EXPIRATION_DAY) != 0);
+   bool aSpec = ((flags & SYMBOL_EXPIRATION_SPECIFIED) != 0);
+   bool aSpD  = ((flags & SYMBOL_EXPIRATION_SPECIFIED_DAY) != 0);
+   ttype = ORDER_TIME_GTC;
+   expTime = 0;
+   if((srcType == ORDER_TIME_SPECIFIED || srcType == ORDER_TIME_SPECIFIED_DAY) && srcExpGmt > 0)
+     {
+      datetime e = (datetime)(srcExpGmt + YM_ServerOffsetSec());
+      if(aSpec)
+        {
+         ttype = ORDER_TIME_SPECIFIED;
+         expTime = e;
+         return;
+        }
+      if(aSpD)
+        {
+         ttype = ORDER_TIME_SPECIFIED_DAY;
+         expTime = e;
+         return;
+        }
+     }
+   else
+      if(srcType == ORDER_TIME_DAY && aDay)
+        {
+         ttype = ORDER_TIME_DAY;
+         return;
+        }
+   if(aGTC)
+      return;
+   if(aDay)
+     {
+      ttype = ORDER_TIME_DAY;
+      return;
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Trade result classification                                      |
+//+------------------------------------------------------------------+
+bool IsOkRc(const uint rc)
+  {
+   return ((int)rc == TRADE_RETCODE_DONE || (int)rc == TRADE_RETCODE_PLACED || (int)rc == TRADE_RETCODE_DONE_PARTIAL);
+  }
+
+bool IsTransientRc(const uint rc)
+  {
+   switch((int)rc)
+     {
+      case TRADE_RETCODE_REQUOTE:
+      case TRADE_RETCODE_PRICE_CHANGED:
+      case TRADE_RETCODE_PRICE_OFF:
+      case TRADE_RETCODE_TIMEOUT:
+      case TRADE_RETCODE_CONNECTION:
+      case TRADE_RETCODE_TOO_MANY_REQUESTS:
+      case TRADE_RETCODE_MARKET_CLOSED:
+      case TRADE_RETCODE_LOCKED:
+      case TRADE_RETCODE_FROZEN:
+      case TRADE_RETCODE_REJECT:
+         return true;
+     }
+   return false;
+  }
+
+//--- outcome unknown: the request may have been executed -> keep write-ahead intent
+bool IsUncertainRc(const uint rc)
+  {
+   switch((int)rc)
+     {
+      case TRADE_RETCODE_TIMEOUT:
+      case TRADE_RETCODE_CONNECTION:
+      case TRADE_RETCODE_ERROR:
+         return true;
+     }
+   return (rc == 0);
+  }
+
+int ClassifyResult(string &err)
+  {
+   uint rc = g_trade.ResultRetcode();
+   if(IsOkRc(rc))
+      return EX_OK;
+   if(rc == 0)
+     {
+      err = "no trade result (request not sent), last error " + IntegerToString(GetLastError());
+      return EX_RETRY;
+     }
+   err = g_trade.ResultRetcodeDescription() + " (" + (string)rc + ")";
+   return IsTransientRc(rc) ? EX_RETRY : EX_FAIL;
+  }
+
+void PrepareTrade(const string sym)
+  {
+   g_trade.SetTypeFillingBySymbol(sym);
+   g_trade.SetDeviationInPoints((ulong)InpMaxSlippagePoints);
+  }
+
+//+------------------------------------------------------------------+
+//| Mapping helpers                                                  |
+//+------------------------------------------------------------------+
+int FindRow(const int srcKind, const ulong srcId)
+  {
+   int n = ArraySize(g_map);
+   for(int i = 0; i < n; i++)
+      if(g_map[i].srcKind == srcKind && g_map[i].srcId == srcId)
+         return i;
+   return -1;
+  }
+
+int AddRow(const int srcKind, const ulong srcId, const int dstKind, const ulong dstTicket,
+           const double volInit, const double volRef, const string dstSymbol)
+  {
+   int n = ArraySize(g_map);
+   ArrayResize(g_map, n + 1);
+   g_map[n].srcKind    = srcKind;
+   g_map[n].srcId      = srcId;
+   g_map[n].dstKind    = dstKind;
+   g_map[n].dstTicket  = dstTicket;
+   g_map[n].srcVolInit = volInit;
+   g_map[n].srcVolRef  = volRef;
+   g_map[n].createdGmt = (long)TimeGMT();
+   g_map[n].dstSymbol  = dstSymbol;
+   g_map[n].missSince  = 0;
+   g_mapDirty = true;
+   return n;
+  }
+
+void RemoveRowAt(const int idx)
+  {
+   int n = ArraySize(g_map);
+   if(idx < 0 || idx >= n)
+      return;
+   for(int i = idx + 1; i < n; i++)
+      g_map[i - 1] = g_map[i];
+   ArrayResize(g_map, n - 1);
+   g_mapDirty = true;
+  }
+
+void RemoveRows(const int srcKind, const ulong srcId)
+  {
+   for(int i = ArraySize(g_map) - 1; i >= 0; i--)
+      if(g_map[i].srcKind == srcKind && g_map[i].srcId == srcId)
+         RemoveRowAt(i);
+  }
+
+bool IsMappedTicket(const ulong t)
+  {
+   int n = ArraySize(g_map);
+   for(int i = 0; i < n; i++)
+      if(g_map[i].dstTicket == t && g_map[i].dstKind != DST_NET)
+         return true;
+   return false;
+  }
+
+double LiveVolume(const int srcKind, const ulong srcId)
+  {
+   double v = 0.0;
+   int n = ArraySize(g_map);
+   for(int i = 0; i < n; i++)
+     {
+      if(g_map[i].srcKind != srcKind || g_map[i].srcId != srcId)
+         continue;
+      if(g_map[i].dstKind != DST_POS || g_map[i].dstTicket == 0)
+         continue;
+      if(PositionSelectByTicket(g_map[i].dstTicket))
+         v += PositionGetDouble(POSITION_VOLUME);
+     }
+   return v;
+  }
+
+void SetVolRef(const int srcKind, const ulong srcId, const double ref)
+  {
+   int n = ArraySize(g_map);
+   for(int i = 0; i < n; i++)
+      if(g_map[i].srcKind == srcKind && g_map[i].srcId == srcId)
+        {
+         g_map[i].srcVolRef = ref;
+         g_mapDirty = true;
+        }
+  }
+
+int FindIntent(const int kind, const ulong id)
+  {
+   int n = ArraySize(g_intents);
+   for(int i = 0; i < n; i++)
+      if(g_intents[i].srcKind == kind && g_intents[i].srcId == id)
+         return i;
+   return -1;
+  }
+
+void RemoveIntentAt(const int idx)
+  {
+   int n = ArraySize(g_intents);
+   if(idx < 0 || idx >= n)
+      return;
+   for(int i = idx + 1; i < n; i++)
+      g_intents[i - 1] = g_intents[i];
+   ArrayResize(g_intents, n - 1);
+   g_mapDirty = true;
+  }
+
+void RemoveIntent(const int kind, const ulong id)
+  {
+   int i = FindIntent(kind, id);
+   if(i >= 0)
+      RemoveIntentAt(i);
+  }
+
+void AddIntent(const int kind, const ulong id, const string sym, const int type, const double vol)
+  {
+   if(FindIntent(kind, id) >= 0)
+      return;
+   int n = ArraySize(g_intents);
+   ArrayResize(g_intents, n + 1);
+   g_intents[n].srcKind   = kind;
+   g_intents[n].srcId     = id;
+   g_intents[n].srvTime   = (long)TimeCurrent();
+   g_intents[n].dstSymbol = sym;
+   g_intents[n].type      = type;
+   g_intents[n].vol       = vol;
+   g_mapDirty = true;
+  }
+
+int GetEvState(const ulong seq)
+  {
+   int n = ArraySize(g_evSt);
+   for(int i = n - 1; i >= 0; i--)
+      if(g_evSt[i].seq == seq)
+         return i;
+   ArrayResize(g_evSt, n + 1);
+   g_evSt[n].seq        = seq;
+   g_evSt[n].status     = EV_PENDING;
+   g_evSt[n].tries      = 0;
+   g_evSt[n].nextTryMsc = 0;
+   return n;
+  }
+
+//--- retry/backoff for reconciliation operations
+int BackoffFind(const string key)
+  {
+   int n = ArraySize(g_bo);
+   for(int i = 0; i < n; i++)
+      if(g_bo[i].key == key)
+         return i;
+   return -1;
+  }
+
+bool BackoffReady(const string key)
+  {
+   int i = BackoffFind(key);
+   if(i < 0)
       return true;
+   return ((long)GetTickCount64() >= g_bo[i].nextMsc);
+  }
 
-   int total = PositionsTotal();
-   for(int i = total - 1; i >= 0; i--)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0 || !PositionSelectByTicket(ticket))
+void BackoffUpdate(const string key, const int res, const string err)
+  {
+   int i = BackoffFind(key);
+   if(res == EX_OK)
+     {
+      if(i >= 0)
+        {
+         int n = ArraySize(g_bo);
+         for(int k = i + 1; k < n; k++)
+            g_bo[k - 1] = g_bo[k];
+         ArrayResize(g_bo, n - 1);
+        }
+      return;
+     }
+   if(res == EX_WAIT)
+      return;
+   if(i < 0)
+     {
+      i = ArraySize(g_bo);
+      ArrayResize(g_bo, i + 1);
+      g_bo[i].key = key;
+      g_bo[i].tries = 0;
+      g_bo[i].nextMsc = 0;
+     }
+   g_bo[i].tries++;
+   long now = (long)GetTickCount64();
+   if(g_bo[i].tries >= InpMaxRetry)
+     {
+      g_bo[i].nextMsc = now + 60000;
+      g_bo[i].tries = 0;
+      RecordFail("reconcile " + key + " gave up for 60s: " + err);
+     }
+   else
+     {
+      g_bo[i].nextMsc = now + InpRetryIntervalMs;
+      YM_Log("reconcile " + key + " attempt " + IntegerToString(g_bo[i].tries) + "/" + IntegerToString(InpMaxRetry) + " failed: " + err);
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Mapping persistence (mapping.dat, written by Destination only)   |
+//+------------------------------------------------------------------+
+bool SaveMapping()
+  {
+   //--- prune event-state ledger: keep everything above ack and the last 20 below
+   int ne = ArraySize(g_evSt);
+   SEvState keep[];
+   int below = 0;
+   for(int i = ne - 1; i >= 0; i--)
+      if(g_evSt[i].seq <= g_ackSeq)
+         below++;
+   int skip = below - 20;
+   for(int i = 0; i < ne; i++)
+     {
+      if(g_evSt[i].seq <= g_ackSeq && skip > 0)
+        {
+         skip--;
+         continue;
+        }
+      int m = ArraySize(keep);
+      ArrayResize(keep, m + 1);
+      keep[m] = g_evSt[i];
+     }
+   ArrayResize(g_evSt, ArraySize(keep));
+   for(int i = 0; i < ArraySize(keep); i++)
+      g_evSt[i] = keep[i];
+
+   int nm = ArraySize(g_map);
+   int ni = ArraySize(g_intents);
+   ne = ArraySize(g_evSt);
+   string lines[];
+   ArrayResize(lines, 1 + nm + ni + ne);
+   lines[0] = "YMC|" + IntegerToString(YM_PROTO_VERSION) + "|MAPPING|" + (string)(long)TimeGMT() + "|" + (string)g_login + "|" +
+              (string)g_mapSrcLogin + "|" + (string)g_ackSeq + "|" + IntegerToString(g_okOps) + "|" + IntegerToString(g_failOps) + "|" +
+              g_session + "|" + IntegerToString((int)AccountInfoInteger(ACCOUNT_MARGIN_MODE));
+   int k = 1;
+   for(int i = 0; i < nm; i++)
+     {
+      lines[k] = "M|" + IntegerToString(g_map[i].srcKind) + "|" + (string)g_map[i].srcId + "|" + IntegerToString(g_map[i].dstKind) + "|" +
+                 (string)g_map[i].dstTicket + "|" + YM_D(g_map[i].srcVolInit) + "|" + YM_D(g_map[i].srcVolRef) + "|" +
+                 (string)g_map[i].createdGmt + "|" + YM_Clean(g_map[i].dstSymbol);
+      k++;
+     }
+   for(int i = 0; i < ni; i++)
+     {
+      lines[k] = "I|" + IntegerToString(g_intents[i].srcKind) + "|" + (string)g_intents[i].srcId + "|" + (string)g_intents[i].srvTime + "|" +
+                 YM_Clean(g_intents[i].dstSymbol) + "|" + IntegerToString(g_intents[i].type) + "|" + YM_D(g_intents[i].vol);
+      k++;
+     }
+   for(int i = 0; i < ne; i++)
+     {
+      lines[k] = "E|" + (string)g_evSt[i].seq + "|" + IntegerToString(g_evSt[i].status) + "|" + IntegerToString(g_evSt[i].tries);
+      k++;
+     }
+   if(!YM_WriteFileAtomic("mapping.dat", lines, k))
+     {
+      g_lastErr = "SaveMapping failed: " + g_lastErr;
+      return false;
+     }
+   g_mapDirty = false;
+   return true;
+  }
+
+void LoadMapping()
+  {
+   string ln[];
+   string p[];
+   int rc = YM_ReadFileLines("mapping.dat", ln);
+   if(rc != YM_READ_OK)
+     {
+      if(rc != YM_READ_MISSING)
+         Print("[DST] mapping.dat unusable (", YM_ReadText(rc), "): starting with empty mapping, will rebuild from live positions/orders");
+      g_mapFresh = true;
+      return;
+     }
+   int hr = YM_ParseHeader(ln[0], "MAPPING", p);
+   if(hr != 0 || ArraySize(p) < 11)
+     {
+      Print("[DST] mapping.dat header invalid / format version mismatch (code ", hr, "): starting with empty mapping");
+      g_mapFresh = true;
+      return;
+     }
+   if(StringToInteger(p[4]) != g_login)
+     {
+      Print("[DST] mapping.dat belongs to Destination account ", p[4], " (this is ", g_login, "): ignored");
+      g_mapFresh = true;
+      return;
+     }
+   g_mapSrcLogin = StringToInteger(p[5]);
+   g_ackSeq      = YM_PU(p[6]);
+   g_okOps       = (int)StringToInteger(p[7]);
+   g_failOps     = (int)StringToInteger(p[8]);
+   int n = ArraySize(ln);
+   for(int i = 1; i < n; i++)
+     {
+      string r[];
+      int c = StringSplit(ln[i], '|', r);
+      if(c >= 9 && r[0] == "M")
+        {
+         int idx = AddRow((int)StringToInteger(r[1]), YM_PU(r[2]), (int)StringToInteger(r[3]), YM_PU(r[4]),
+                          YM_PD(r[5]), YM_PD(r[6]), r[8]);
+         g_map[idx].createdGmt = StringToInteger(r[7]);
+        }
+      else
+         if(c >= 7 && r[0] == "I")
+           {
+            int m = ArraySize(g_intents);
+            ArrayResize(g_intents, m + 1);
+            g_intents[m].srcKind   = (int)StringToInteger(r[1]);
+            g_intents[m].srcId     = YM_PU(r[2]);
+            g_intents[m].srvTime   = StringToInteger(r[3]);
+            g_intents[m].dstSymbol = r[4];
+            g_intents[m].type      = (int)StringToInteger(r[5]);
+            g_intents[m].vol       = YM_PD(r[6]);
+           }
+         else
+            if(c >= 4 && r[0] == "E")
+              {
+               int m = ArraySize(g_evSt);
+               ArrayResize(g_evSt, m + 1);
+               g_evSt[m].seq        = YM_PU(r[1]);
+               int st               = (int)StringToInteger(r[2]);
+               g_evSt[m].status     = (st == EV_PROCESSING) ? EV_PENDING : st;
+               g_evSt[m].tries      = (int)StringToInteger(r[3]);
+               g_evSt[m].nextTryMsc = 0;
+              }
+     }
+   g_mapDirty = false;
+   g_mapFresh = false;
+   Print("[DST] mapping restored: ", ArraySize(g_map), " row(s), ", ArraySize(g_intents), " open intent(s), ack=", g_ackSeq);
+  }
+
+//+------------------------------------------------------------------+
+//| Live-destination lookups (idempotency / recovery)                |
+//+------------------------------------------------------------------+
+bool FindDestByTag(const int srcKind, const ulong srcId, int &dKind, ulong &dTicket)
+  {
+   int n = PositionsTotal();
+   for(int i = 0; i < n; i++)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t == 0)
          continue;
       if(PositionGetInteger(POSITION_MAGIC) != InpCopyMagicNumber)
          continue;
-      if(PositionGetString(POSITION_SYMBOL) != destSym)
+      int k = 0;
+      ulong id = 0;
+      if(!ParseTag(PositionGetString(POSITION_COMMENT), k, id))
          continue;
-      int pDir = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? 1 : -1;
-      if(pDir == dir)
-      {
-         outTicket = ticket;
-         outPosId  = PositionGetInteger(POSITION_IDENTIFIER);
+      if(k == srcKind && id == srcId)
+        {
+         dKind = DST_POS;
+         dTicket = t;
          return true;
-      }
-   }
-
-   return false;
-}
-
-int CountActiveMappedOnSymbol(const string destSym)
-{
-   int count = 0;
-   int total = ArraySize(g_maps);
-   for(int i = 0; i < total; i++)
-   {
-      if(g_maps[i].kind == "POS" && g_maps[i].status == "ACTIVE" && g_maps[i].destSymbol == destSym)
-         count++;
-   }
-   return count;
-}
-
-bool ExecuteOpenMarket(long eventId, long sourceId, const string srcSym, int srcPosType,
-                       double srcVol, double srcSL, double srcTP, ulong &outTicket, long &outPosId,
-                       string &outDestSym, double &outDestVol, string &outMsg)
-{
-   outDestSym = ResolveDestinationSymbol(srcSym);
-   if(StringLen(outDestSym) == 0)
-   {
-      outMsg = "Symbol not found: " + srcSym;
-      return false;
-   }
-
-   bool isBuy = (srcPosType == POSITION_TYPE_BUY);
-   if(!CheckSymbolTradePermission(outDestSym, isBuy))
-   {
-      outMsg = "Trading disabled for symbol: " + outDestSym;
-      return false;
-   }
-
-   if(!CheckSpreadValid(outDestSym))
-   {
-      outMsg = g_lastError;
-      return false;
-   }
-
-   outDestVol = CalculateDestinationVolume(outDestSym, srcVol);
-   string tagComment = BuildOrderComment(eventId, sourceId);
-
-   m_trade.SetExpertMagicNumber((ulong)InpCopyMagicNumber);
-   m_trade.SetDeviationInPoints((ulong)InpMaxSlippagePoints);
-   m_trade.SetTypeFilling(GetBrokerFillingMode(outDestSym));
-   m_trade.SetAsyncMode(false);
-
-   ENUM_ORDER_TYPE orderType = isBuy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
-
-   for(int attempt = 1; attempt <= InpMaxRetry + 1; attempt++)
-   {
-      double execPrice = isBuy ? SymbolInfoDouble(outDestSym, SYMBOL_ASK) : SymbolInfoDouble(outDestSym, SYMBOL_BID);
-      double sl = InpCopySL ? srcSL : 0.0;
-      double tp = InpCopyTP ? srcTP : 0.0;
-      SanitizeStopsForMarket(outDestSym, isBuy, execPrice, sl, tp);
-
-      bool ok = m_trade.PositionOpen(outDestSym, orderType, outDestVol, execPrice, sl, tp, tagComment);
-      uint ret = m_trade.ResultRetcode();
-
-      if(ok && (ret == TRADE_RETCODE_DONE || ret == TRADE_RETCODE_DONE_PARTIAL || ret == TRADE_RETCODE_PLACED))
-      {
-         ResolveExecutedPosition(m_trade.ResultOrder(), m_trade.ResultDeal(), tagComment, outDestSym, isBuy ? 1 : -1, outTicket, outPosId);
-         outMsg = StringFormat("Opened %s %.2f @ %.5f (ret=%u)", outDestSym, outDestVol, execPrice, ret);
+        }
+     }
+   n = OrdersTotal();
+   for(int i = 0; i < n; i++)
+     {
+      ulong t = OrderGetTicket(i);
+      if(t == 0)
+         continue;
+      if(OrderGetInteger(ORDER_MAGIC) != InpCopyMagicNumber)
+         continue;
+      int k = 0;
+      ulong id = 0;
+      if(!ParseTag(OrderGetString(ORDER_COMMENT), k, id))
+         continue;
+      if(k == srcKind && id == srcId)
+        {
+         dKind = DST_ORD;
+         dTicket = t;
          return true;
-      }
-
-      outMsg = StringFormat("Open failed ret=%u (%s)", ret, m_trade.ResultRetcodeDescription());
-      if(attempt <= InpMaxRetry)
-         Sleep(InpRetryIntervalMs);
-   }
-
+        }
+     }
    return false;
-}
+  }
 
-bool ExecuteCloseMarket(ulong destTicket, long destPosId, const string destSym, double mappedVol, string &outMsg)
-{
-   if(IsNettingAccount())
-   {
-      int activeOnSym = CountActiveMappedOnSymbol(destSym);
-      if(activeOnSym > 1)
-      {
-         ulong liveTicket = 0;
-         long liveId = 0;
-         double liveVol = 0.0;
-         if(FindLivePositionByCommentOrId("", destPosId, liveTicket, liveId, liveVol) && liveVol > mappedVol + 0.0000001)
-         {
-            double closeVol = NormalizeVolume(destSym, mappedVol);
-            m_trade.SetExpertMagicNumber((ulong)InpCopyMagicNumber);
-            m_trade.SetDeviationInPoints((ulong)InpMaxSlippagePoints);
-            m_trade.SetTypeFilling(GetBrokerFillingMode(destSym));
+bool FindUnmappedPositionByTag(const int srcKind, const ulong srcId, ulong &dTicket)
+  {
+   int n = PositionsTotal();
+   for(int i = 0; i < n; i++)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t == 0)
+         continue;
+      if(PositionGetInteger(POSITION_MAGIC) != InpCopyMagicNumber)
+         continue;
+      int k = 0;
+      ulong id = 0;
+      if(!ParseTag(PositionGetString(POSITION_COMMENT), k, id))
+         continue;
+      if(k == srcKind && id == srcId && !IsMappedTicket(t))
+        {
+         dTicket = t;
+         return true;
+        }
+     }
+   return false;
+  }
 
-            for(int attempt = 1; attempt <= InpMaxRetry + 1; attempt++)
-            {
-               if(m_trade.PositionClosePartial(liveTicket, closeVol, (ulong)InpMaxSlippagePoints))
-               {
-                  uint ret = m_trade.ResultRetcode();
-                  if(ret == TRADE_RETCODE_DONE || ret == TRADE_RETCODE_DONE_PARTIAL)
-                  {
-                     outMsg = StringFormat("Netting partial close %.2f on %s", closeVol, destSym);
-                     return true;
-                  }
-               }
-               if(attempt <= InpMaxRetry)
-                  Sleep(InpRetryIntervalMs);
-            }
-            outMsg = StringFormat("Netting partial close failed ret=%u", m_trade.ResultRetcode());
+//--- rebuild mapping rows from live Destination positions/orders carrying our tag
+void RebuildMappingFromDest()
+  {
+   int added = 0;
+   //--- netting positions carry no per-source identity; only pending orders are re-adopted there
+   if(!g_netting)
+     {
+      int n = PositionsTotal();
+      for(int i = 0; i < n; i++)
+        {
+         ulong t = PositionGetTicket(i);
+         if(t == 0)
+            continue;
+         if(PositionGetInteger(POSITION_MAGIC) != InpCopyMagicNumber)
+            continue;
+         int k = 0;
+         ulong id = 0;
+         if(!ParseTag(PositionGetString(POSITION_COMMENT), k, id))
+            continue;
+         if(IsMappedTicket(t))
+            continue;
+         AddRow(k, id, DST_POS, t, 0.0, 0.0, PositionGetString(POSITION_SYMBOL));
+         added++;
+        }
+     }
+   int n2 = OrdersTotal();
+   for(int i = 0; i < n2; i++)
+     {
+      ulong t = OrderGetTicket(i);
+      if(t == 0)
+         continue;
+      if(OrderGetInteger(ORDER_MAGIC) != InpCopyMagicNumber)
+         continue;
+      int k = 0;
+      ulong id = 0;
+      if(!ParseTag(OrderGetString(ORDER_COMMENT), k, id))
+         continue;
+      if(IsMappedTicket(t))
+         continue;
+      AddRow(k, id, DST_ORD, t, 0.0, 0.0, OrderGetString(ORDER_SYMBOL));
+      added++;
+     }
+   if(added > 0)
+     {
+      g_mapFresh = false;
+      Print("[DST] recovery: ", added, " live Destination position/order(s) re-adopted into mapping by tag");
+     }
+  }
+
+//--- crash recovery for write-ahead intents. returns 1 if the operation is found (handled), 0 otherwise
+int RecoverIntent(const int idx)
+  {
+   if(idx < 0 || idx >= ArraySize(g_intents))
+      return 0;
+   SIntent it = g_intents[idx];
+   int dk = 0;
+   ulong dt = 0;
+   if(FindDestByTag(it.srcKind, it.srcId, dk, dt))
+     {
+      if(!IsMappedTicket(dt))
+         AddRow(it.srcKind, it.srcId, dk, dt, 0.0, 0.0, it.dstSymbol);
+      RemoveIntentAt(idx);
+      Print("[DST] recovery: intent for ", MakeTag(it.srcKind, it.srcId), " found live on Destination (ticket ", dt, ") - not re-sent");
+      return 1;
+     }
+   bool found = false;
+   datetime from = (datetime)(it.srvTime - 120);
+   if(HistorySelect(from, TimeCurrent() + 86400))
+     {
+      if(it.srcKind == SRC_POS)
+        {
+         int total = HistoryDealsTotal();
+         for(int i = 0; i < total && !found; i++)
+           {
+            ulong d = HistoryDealGetTicket(i);
+            if(d == 0)
+               continue;
+            if(HistoryDealGetInteger(d, DEAL_MAGIC) != InpCopyMagicNumber)
+               continue;
+            if((ENUM_DEAL_ENTRY)HistoryDealGetInteger(d, DEAL_ENTRY) != DEAL_ENTRY_IN)
+               continue;
+            int k = 0;
+            ulong id = 0;
+            if(ParseTag(HistoryDealGetString(d, DEAL_COMMENT), k, id) && k == it.srcKind && id == it.srcId)
+               found = true;
+           }
+        }
+      else
+        {
+         int total = HistoryOrdersTotal();
+         for(int i = 0; i < total && !found; i++)
+           {
+            ulong o = HistoryOrderGetTicket(i);
+            if(o == 0)
+               continue;
+            if(HistoryOrderGetInteger(o, ORDER_MAGIC) != InpCopyMagicNumber)
+               continue;
+            int k = 0;
+            ulong id = 0;
+            if(ParseTag(HistoryOrderGetString(o, ORDER_COMMENT), k, id) && k == it.srcKind && id == it.srcId)
+               found = true;
+           }
+        }
+     }
+   if(found)
+     {
+      if(FindRow(it.srcKind, it.srcId) < 0)
+         AddRow(it.srcKind, it.srcId, (it.srcKind == SRC_POS ? DST_POS : DST_ORD), 0, 0.0, 0.0, it.dstSymbol);
+      RemoveIntentAt(idx);
+      Print("[DST] recovery: intent for ", MakeTag(it.srcKind, it.srcId), " already executed and finished in history - will not be repeated");
+      return 1;
+     }
+   RemoveIntentAt(idx);
+   return 0;
+  }
+
+void RecoverAllIntents()
+  {
+   for(int i = ArraySize(g_intents) - 1; i >= 0; i--)
+      RecoverIntent(i);
+  }
+
+//+------------------------------------------------------------------+
+//| Reading Source files                                             |
+//+------------------------------------------------------------------+
+bool ReadSnapshotFile()
+  {
+   string ln[];
+   string h[];
+   int rc = YM_ReadFileLines("snapshot.dat", ln);
+   if(rc != YM_READ_OK)
+     {
+      g_snapErr = "snapshot.dat " + YM_ReadText(rc);
+      return false;
+     }
+   int hr = YM_ParseHeader(ln[0], "SNAPSHOT", h);
+   if(hr != 0 || ArraySize(h) < 9)
+     {
+      g_snapErr = (hr == -2) ? "snapshot.dat format version mismatch" : "snapshot.dat invalid header";
+      return false;
+     }
+   SSnapPos tPos[];
+   SSnapOrd tOrd[];
+   int n = ArraySize(ln);
+   for(int i = 1; i < n; i++)
+     {
+      string r[];
+      int c = StringSplit(ln[i], '|', r);
+      if(c >= 12 && r[0] == "P")
+        {
+         int m = ArraySize(tPos);
+         ArrayResize(tPos, m + 1);
+         tPos[m].ident     = YM_PU(r[1]);
+         tPos[m].ticket    = YM_PU(r[2]);
+         tPos[m].symbol    = r[3];
+         tPos[m].type      = (int)StringToInteger(r[4]);
+         tPos[m].volume    = YM_PD(r[5]);
+         tPos[m].priceOpen = YM_PD(r[6]);
+         tPos[m].sl        = YM_PD(r[7]);
+         tPos[m].tp        = YM_PD(r[8]);
+         tPos[m].magic     = StringToInteger(r[9]);
+         tPos[m].timeMsc   = StringToInteger(r[10]);
+         tPos[m].origOrder = YM_PU(r[11]);
+        }
+      else
+         if(c >= 13 && r[0] == "O")
+           {
+            int m = ArraySize(tOrd);
+            ArrayResize(tOrd, m + 1);
+            tOrd[m].ticket    = YM_PU(r[1]);
+            tOrd[m].symbol    = r[2];
+            tOrd[m].type      = (int)StringToInteger(r[3]);
+            tOrd[m].volume    = YM_PD(r[4]);
+            tOrd[m].price     = YM_PD(r[5]);
+            tOrd[m].stopLimit = YM_PD(r[6]);
+            tOrd[m].sl        = YM_PD(r[7]);
+            tOrd[m].tp        = YM_PD(r[8]);
+            tOrd[m].magic     = StringToInteger(r[9]);
+            tOrd[m].timeSetup = StringToInteger(r[10]);
+            tOrd[m].expType   = (int)StringToInteger(r[11]);
+            tOrd[m].expGmt    = StringToInteger(r[12]);
+           }
+         else
+           {
+            g_snapErr = "snapshot.dat contains an unreadable row";
             return false;
-         }
-      }
-   }
+           }
+     }
+   int np = ArraySize(tPos);
+   ArrayResize(g_sPos, np);
+   for(int i = 0; i < np; i++)
+      g_sPos[i] = tPos[i];
+   int no = ArraySize(tOrd);
+   ArrayResize(g_sOrd, no);
+   for(int i = 0; i < no; i++)
+      g_sOrd[i] = tOrd[i];
+   g_snapSeq     = YM_PU(h[3]);
+   g_snapGmt     = StringToInteger(h[4]);
+   g_snapLogin   = StringToInteger(h[5]);
+   g_snapLastSeq = YM_PU(h[6]);
+   g_snapServer  = h[8];
+   g_snapValid   = true;
+   g_snapErr     = "";
+   return true;
+  }
 
-   ulong liveTicket = 0;
-   long liveId = 0;
-   double liveVol = 0.0;
-   if(!FindLivePositionByCommentOrId("", destPosId, liveTicket, liveId, liveVol))
-   {
-      if(PositionSelectByTicket(destTicket))
-         liveTicket = destTicket;
-      else
-      {
-         outMsg = "Position already closed on Destination";
-         return true;
-      }
-   }
-
-   m_trade.SetExpertMagicNumber((ulong)InpCopyMagicNumber);
-   m_trade.SetDeviationInPoints((ulong)InpMaxSlippagePoints);
-   m_trade.SetTypeFilling(GetBrokerFillingMode(destSym));
-
-   for(int attempt = 1; attempt <= InpMaxRetry + 1; attempt++)
-   {
-      if(m_trade.PositionClose(liveTicket, (ulong)InpMaxSlippagePoints))
-      {
-         uint ret = m_trade.ResultRetcode();
-         if(ret == TRADE_RETCODE_DONE || ret == TRADE_RETCODE_DONE_PARTIAL)
-         {
-            outMsg = StringFormat("Closed ticket %I64u (ret=%u)", liveTicket, ret);
-            return true;
-         }
-      }
-      outMsg = StringFormat("Close failed ret=%u (%s)", m_trade.ResultRetcode(), m_trade.ResultRetcodeDescription());
-      if(attempt <= InpMaxRetry)
-         Sleep(InpRetryIntervalMs);
-   }
-
-   return false;
-}
-
-bool ExecutePartialClose(ulong destTicket, long destPosId, const string destSym,
-                         double srcClosedVol, double srcPrevVol, double mappedDestVol,
-                         double &outRemainingDestVol, string &outMsg)
-{
-   outRemainingDestVol = mappedDestVol;
-   if(!InpCopyPartialClose)
-   {
-      outMsg = "Partial close disabled by input";
-      return true;
-   }
-
-   ulong liveTicket = 0;
-   long liveId = 0;
-   double liveVol = 0.0;
-   if(!FindLivePositionByCommentOrId("", destPosId, liveTicket, liveId, liveVol))
-   {
-      if(PositionSelectByTicket(destTicket))
-      {
-         liveTicket = destTicket;
-         liveVol = PositionGetDouble(POSITION_VOLUME);
-      }
-      else
-      {
-         outRemainingDestVol = 0.0;
-         outMsg = "Position not found for partial close";
+bool ReadEventsFile()
+  {
+   string ln[];
+   string h[];
+   int rc = YM_ReadFileLines("events.dat", ln);
+   if(rc != YM_READ_OK)
+     {
+      g_evErr = "events.dat " + YM_ReadText(rc);
+      return false;
+     }
+   int hr = YM_ParseHeader(ln[0], "EVENTS", h);
+   if(hr != 0 || ArraySize(h) < 7)
+     {
+      g_evErr = (hr == -2) ? "events.dat format version mismatch" : "events.dat invalid header";
+      return false;
+     }
+   SEvent tmp[];
+   int n = ArraySize(ln);
+   ulong prev = 0;
+   for(int i = 1; i < n; i++)
+     {
+      string p[];
+      int c = StringSplit(ln[i], '|', p);
+      if(c < 17 || p[0] != "V")
+        {
+         g_evErr = "events.dat contains an unreadable row";
          return false;
-      }
-   }
+        }
+      int m = ArraySize(tmp);
+      ArrayResize(tmp, m + 1);
+      tmp[m].seq     = YM_PU(p[1]);
+      tmp[m].gmt     = StringToInteger(p[2]);
+      tmp[m].type    = p[3];
+      tmp[m].id      = YM_PU(p[4]);
+      tmp[m].id2     = YM_PU(p[5]);
+      tmp[m].symbol  = p[6];
+      tmp[m].otype   = (int)StringToInteger(p[7]);
+      tmp[m].vol     = YM_PD(p[8]);
+      tmp[m].vol2    = YM_PD(p[9]);
+      tmp[m].price   = YM_PD(p[10]);
+      tmp[m].price2  = YM_PD(p[11]);
+      tmp[m].sl      = YM_PD(p[12]);
+      tmp[m].tp      = YM_PD(p[13]);
+      tmp[m].magic   = StringToInteger(p[14]);
+      tmp[m].expType = (int)StringToInteger(p[15]);
+      tmp[m].expGmt  = StringToInteger(p[16]);
+      if(tmp[m].seq == 0 || tmp[m].seq <= prev)
+        {
+         g_evErr = "events.dat sequence not strictly increasing";
+         return false;
+        }
+      prev = tmp[m].seq;
+     }
+   int ne = ArraySize(tmp);
+   ArrayResize(g_events, ne);
+   for(int i = 0; i < ne; i++)
+      g_events[i] = tmp[i];
+   g_evHead  = YM_PU(h[3]);
+   g_evValid = true;
+   g_evErr   = "";
+   return true;
+  }
 
-   double ratio = (srcPrevVol > 0.0) ? (srcClosedVol / srcPrevVol) : 0.0;
-   double targetClose = (InpFixedLot > 0.0) ? (mappedDestVol * ratio) : (srcClosedVol * InpLotMultiplier);
-   double minVol = SymbolInfoDouble(destSym, SYMBOL_VOLUME_MIN);
-   double closeVol = NormalizeVolume(destSym, targetClose);
-
-   if(closeVol >= mappedDestVol - minVol * 0.5)
-   {
-      if(mappedDestVol > minVol)
-         closeVol = NormalizeVolume(destSym, mappedDestVol - minVol);
+void ReadSource()
+  {
+   long nowGmt = (long)TimeGMT();
+   ulong nowMs = GetTickCount64();
+   string ln[];
+   string p[];
+   int rc = YM_ReadFileLines("status.dat", ln);
+   bool statusOk = false;
+   if(rc == YM_READ_OK)
+     {
+      int hr = YM_ParseHeader(ln[0], "STATUS", p);
+      if(hr == 0 && ArraySize(p) > 11)
+        {
+         statusOk     = true;
+         g_srcHb      = StringToInteger(p[3]);
+         g_srcState   = p[4];
+         g_srcLogin   = StringToInteger(p[5]);
+         g_srcHead    = YM_PU(p[8]);
+         g_srcSnapSeq = YM_PU(p[9]);
+        }
       else
-      {
-         outMsg = "Skipped partial close: volume already at broker minimum";
-         return true;
-      }
-   }
+         g_srcMsg = (hr == -2) ? "status.dat format version mismatch" : "status.dat invalid header";
+     }
+   else
+      g_srcMsg = "status.dat " + YM_ReadText(rc);
+   g_srcStatusOk = statusOk;
 
-   if(closeVol < minVol)
-   {
-      outMsg = "Skipped partial close: calculated volume below minimum";
-      return true;
-   }
+   if(statusOk)
+     {
+      long age = nowGmt - g_srcHb;
+      g_srcOnline = (age <= InpSourceTimeoutSec && g_srcState != "STOPPED");
+      g_srcReliable = (g_srcOnline && g_srcState == "RUNNING");
+      if(g_srcState == "STOPPED")
+         g_srcMsg = "Source EA stopped (no instructions will be inferred)";
+      else
+         if(age > InpSourceTimeoutSec)
+            g_srcMsg = "Source OFFLINE - heartbeat " + (string)age + "s old (positions are NOT closed)";
+         else
+            if(g_srcState != "RUNNING")
+               g_srcMsg = "Source " + g_srcState + " (data not trusted, nothing is closed)";
+            else
+               g_srcMsg = "ONLINE (heartbeat " + (string)age + "s ago)";
+     }
+   else
+     {
+      g_srcOnline = false;
+      g_srcReliable = false;
+     }
 
-   m_trade.SetExpertMagicNumber((ulong)InpCopyMagicNumber);
-   m_trade.SetDeviationInPoints((ulong)InpMaxSlippagePoints);
-   m_trade.SetTypeFilling(GetBrokerFillingMode(destSym));
+   bool blind = false;
+   if(!statusOk && nowMs - g_lastBlindMs >= 2000)
+     {
+      blind = true;
+      g_lastBlindMs = nowMs;
+     }
+   if(nowMs - g_lastBadReadMs < 1000)
+      return;
+   bool needSnap = statusOk ? (g_srcSnapSeq != g_snapSeq || !g_snapValid) : blind;
+   bool needEv   = statusOk ? (g_srcHead != g_evHead || !g_evValid) : blind;
+   bool ok = true;
+   if(needSnap)
+      ok = ReadSnapshotFile();
+   if(ok && (needEv || (needSnap && g_evHead < g_snapLastSeq)))
+      ok = ReadEventsFile();
+   else
+      if(!ok && needEv)
+         ok = ReadEventsFile();
+   if(!ok)
+     {
+      g_lastBadReadMs = nowMs;
+      if(g_snapErr != "" || g_evErr != "")
+         YM_Log("source read problem: " + g_snapErr + " " + g_evErr + " (previous data kept, no action inferred)");
+     }
+  }
 
-   for(int attempt = 1; attempt <= InpMaxRetry + 1; attempt++)
-   {
-      if(m_trade.PositionClosePartial(liveTicket, closeVol, (ulong)InpMaxSlippagePoints))
-      {
-         uint ret = m_trade.ResultRetcode();
-         if(ret == TRADE_RETCODE_DONE || ret == TRADE_RETCODE_DONE_PARTIAL)
-         {
-            outRemainingDestVol = MathMax(0.0, mappedDestVol - closeVol);
-            outMsg = StringFormat("Partial closed %.2f on %s (rem %.2f)", closeVol, destSym, outRemainingDestVol);
-            return true;
-         }
-      }
-      outMsg = StringFormat("Partial close failed ret=%u (%s)", m_trade.ResultRetcode(), m_trade.ResultRetcodeDescription());
-      if(attempt <= InpMaxRetry)
-         Sleep(InpRetryIntervalMs);
-   }
+//+------------------------------------------------------------------+
+//| Snapshot lookups                                                 |
+//+------------------------------------------------------------------+
+bool PassMagic(const long m)
+  {
+   return (InpSourceMagicFilter == 0 || m == InpSourceMagicFilter);
+  }
 
-   return false;
-}
+int FindSnapPos(const ulong ident)
+  {
+   int n = ArraySize(g_sPos);
+   for(int i = 0; i < n; i++)
+      if(g_sPos[i].ident == ident)
+         return i;
+   return -1;
+  }
 
-bool ExecuteModifyPosition(ulong destTicket, long destPosId, const string destSym,
-                           double srcSL, double srcTP, string &outMsg)
-{
+int FindSnapPosByOrigin(const ulong orderId)
+  {
+   int n = ArraySize(g_sPos);
+   for(int i = 0; i < n; i++)
+      if(g_sPos[i].origOrder == orderId)
+         return i;
+   return -1;
+  }
+
+int FindSnapOrd(const ulong ticket)
+  {
+   int n = ArraySize(g_sOrd);
+   for(int i = 0; i < n; i++)
+      if(g_sOrd[i].ticket == ticket)
+         return i;
+   return -1;
+  }
+
+bool EventObsolete(const int kind, const ulong seq, const ulong id)
+  {
+   if(!g_snapValid || g_snapLastSeq < seq)
+      return false;
+   if(kind == SRC_POS)
+      return (FindSnapPos(id) < 0);
+   return (FindSnapOrd(id) < 0);
+  }
+
+//+------------------------------------------------------------------+
+//| Trade primitives                                                 |
+//+------------------------------------------------------------------+
+int ClosePositionTicket(const ulong ticket, string &err)
+  {
+   if(!PositionSelectByTicket(ticket))
+      return EX_OK;
+   string sym = PositionGetString(POSITION_SYMBOL);
+   PrepareTrade(sym);
+   ResetLastError();
+   bool sent = g_trade.PositionClose(ticket, (ulong)InpMaxSlippagePoints);
+   uint rc = g_trade.ResultRetcode();
+   if(sent && IsOkRc(rc))
+     {
+      g_okOps++;
+      YM_Log("closed Destination position " + (string)ticket + " " + sym);
+      return EX_OK;
+     }
+   if((int)rc == TRADE_RETCODE_POSITION_CLOSED)
+      return EX_OK;
+   int res = ClassifyResult(err);
+   if(res == EX_OK)
+      res = EX_RETRY;
+   err = "close " + (string)ticket + ": " + err;
+   return res;
+  }
+
+int ClosePartialTicket(const ulong ticket, const double vol, string &err)
+  {
+   if(!PositionSelectByTicket(ticket))
+      return EX_OK;
+   string sym = PositionGetString(POSITION_SYMBOL);
+   PrepareTrade(sym);
+   ResetLastError();
+   bool sent = g_trade.PositionClosePartial(ticket, vol, (ulong)InpMaxSlippagePoints);
+   uint rc = g_trade.ResultRetcode();
+   if(sent && IsOkRc(rc))
+     {
+      g_okOps++;
+      YM_Log("partial close " + DoubleToString(vol, 2) + " of Destination position " + (string)ticket);
+      return EX_OK;
+     }
+   int res = ClassifyResult(err);
+   if(res == EX_OK)
+      res = EX_RETRY;
+   err = "partial close " + (string)ticket + ": " + err;
+   return res;
+  }
+
+//--- modify SL/TP of a Destination position with full validation
+int ModifyPositionSLTP(const ulong ticket, const double wantSL, const double wantTP, string &err)
+  {
+   if(!PositionSelectByTicket(ticket))
+      return EX_OK;
+   string sym = PositionGetString(POSITION_SYMBOL);
+   int ptype = (int)PositionGetInteger(POSITION_TYPE);
+   double curSL = PositionGetDouble(POSITION_SL);
+   double curTP = PositionGetDouble(POSITION_TP);
+   double sl = InpCopySL ? NormPrice(sym, wantSL) : curSL;
+   double tp = InpCopyTP ? NormPrice(sym, wantTP) : curTP;
+   if(PriceEq(sym, sl, curSL) && PriceEq(sym, tp, curTP))
+      return EX_OK;
+   string why = "";
+   if(!PositionStopsOk(sym, ptype, (PriceEq(sym, sl, curSL) ? 0.0 : sl), (PriceEq(sym, tp, curTP) ? 0.0 : tp), why))
+     {
+      err = "modify " + (string)ticket + ": " + why;
+      return EX_RETRY;
+     }
+   if(PositionFrozen(sym, ptype, curSL, curTP))
+     {
+      err = "modify " + (string)ticket + ": inside freeze level";
+      return EX_RETRY;
+     }
+   ResetLastError();
+   bool sent = g_trade.PositionModify(ticket, sl, tp);
+   uint rc = g_trade.ResultRetcode();
+   if((sent && IsOkRc(rc)) || (int)rc == TRADE_RETCODE_NO_CHANGES)
+     {
+      g_okOps++;
+      YM_Log("modified SL/TP of Destination position " + (string)ticket + " SL=" + DoubleToString(sl, 5) + " TP=" + DoubleToString(tp, 5));
+      return EX_OK;
+     }
+   int res = ClassifyResult(err);
+   if(res == EX_OK)
+      res = EX_RETRY;
+   err = "modify " + (string)ticket + ": " + err;
+   return res;
+  }
+
+int DeleteDestPending(const ulong ticket, string &err)
+  {
+   if(!OrderSelect(ticket))
+      return EX_OK;
+   if(PendingFrozenSelected())
+     {
+      err = "delete pending " + (string)ticket + ": inside freeze level";
+      return EX_RETRY;
+     }
+   string sym = OrderGetString(ORDER_SYMBOL);
+   PrepareTrade(sym);
+   ResetLastError();
+   bool sent = g_trade.OrderDelete(ticket);
+   uint rc = g_trade.ResultRetcode();
+   if(sent && IsOkRc(rc))
+     {
+      g_okOps++;
+      YM_Log("deleted Destination pending order " + (string)ticket);
+      return EX_OK;
+     }
+   int res = ClassifyResult(err);
+   if(res == EX_OK)
+      res = EX_RETRY;
+   err = "delete pending " + (string)ticket + ": " + err;
+   return res;
+  }
+
+//+------------------------------------------------------------------+
+//| Market position copy (HEDGING)                                   |
+//+------------------------------------------------------------------+
+//--- sends one or more market orders (chunks of at most SYMBOL_VOLUME_MAX) and records mapping rows
+int SendMarket(const ulong ident, const string sym, const int ptype, const double volume, const double sl, const double tp,
+               const double srcVolInit, const double srcVolRef, const bool withIntent, string &err)
+  {
+   double vmax = SymbolInfoDouble(sym, SYMBOL_VOLUME_MAX);
+   double vmin = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
+   if(vmax <= 0.0)
+      vmax = volume;
+   double remaining = volume;
+   int chunks = 0;
+   string tag = MakeTag(SRC_POS, ident);
+   while(remaining >= vmin - 1e-9)
+     {
+      double chunk = NormVolume(sym, MathMin(remaining, vmax), false);
+      if(chunk <= 0.0)
+         break;
+      if(withIntent && chunks == 0)
+        {
+         AddIntent(SRC_POS, ident, sym, ptype, volume);
+         if(!SaveMapping())
+           {
+            err = "cannot persist write-ahead intent: " + g_lastErr;
+            RemoveIntent(SRC_POS, ident);
+            return EX_RETRY;
+           }
+        }
+      PrepareTrade(sym);
+      ResetLastError();
+      bool sent = false;
+      if(ptype == POSITION_TYPE_BUY)
+         sent = g_trade.Buy(chunk, sym, 0.0, sl, tp, tag);
+      else
+         sent = g_trade.Sell(chunk, sym, 0.0, sl, tp, tag);
+      uint rc = g_trade.ResultRetcode();
+      if(sent && IsOkRc(rc))
+        {
+         ulong pt = 0;
+         ulong deal = g_trade.ResultDeal();
+         if(deal > 0 && HistoryDealSelect(deal))
+            pt = (ulong)HistoryDealGetInteger(deal, DEAL_POSITION_ID);
+         if(pt == 0 || !PositionSelectByTicket(pt))
+           {
+            ulong alt = 0;
+            if(FindUnmappedPositionByTag(SRC_POS, ident, alt))
+               pt = alt;
+           }
+         AddRow(SRC_POS, ident, DST_POS, pt, srcVolInit, srcVolRef, sym);
+         if(pt == 0)
+            Print("[DST] WARNING: market order for ", tag, " executed but position ticket could not be determined; row kept as tombstone to prevent duplicates");
+         g_okOps++;
+         YM_Log("opened " + (ptype == POSITION_TYPE_BUY ? "BUY " : "SELL ") + DoubleToString(chunk, 2) + " " + sym +
+                " tag=" + tag + " dest ticket=" + (string)pt + " retcode=" + (string)rc);
+         remaining -= chunk;
+         chunks++;
+         continue;
+        }
+      int res = ClassifyResult(err);
+      if(res == EX_OK)
+         res = EX_RETRY;
+      err = "open " + tag + " " + sym + ": " + err;
+      if(!IsUncertainRc(rc) && chunks == 0)
+         RemoveIntent(SRC_POS, ident);
+      if(chunks > 0)
+        {
+         SaveMapping();
+         return EX_FAIL;
+        }
+      return res;
+     }
+   if(withIntent)
+      RemoveIntent(SRC_POS, ident);
+   if(!SaveMapping())
+      YM_Log("warning: mapping not saved yet (" + g_lastErr + "), will retry");
+   return EX_OK;
+  }
+
+int OpenCopyPosition(const ulong ident, const ulong origOrder, const string srcSym, const int ptype,
+                     const double srcVol, const double sl, const double tp, string &err)
+  {
+   int dk = 0;
+   ulong dt = 0;
+   string sym = MapSymbol(srcSym);
+   //--- idempotency 1: mapping row
+   if(FindRow(SRC_POS, ident) >= 0)
+      return EX_OK;
+   //--- idempotency 2: live Destination position/order carrying our tag
+   if(FindDestByTag(SRC_POS, ident, dk, dt))
+     {
+      AddRow(SRC_POS, ident, dk, dt, srcVol, srcVol, sym);
+      YM_Log("idempotent: " + MakeTag(SRC_POS, ident) + " already exists on Destination (ticket " + (string)dt + ") - not re-opened");
+      return EX_OK;
+     }
+   //--- idempotency 3: uncertain previous attempt (write-ahead intent)
+   int ii = FindIntent(SRC_POS, ident);
+   if(ii >= 0 && RecoverIntent(ii) == 1)
+      return EX_OK;
+
+   if(!PrepareSymbol(sym, err))
+      return EX_FAIL;
+   bool isBuy = (ptype == POSITION_TYPE_BUY);
+   if(!TradeModeAllows(sym, isBuy))
+     {
+      err = "trade direction not allowed on " + sym;
+      return EX_FAIL;
+     }
+   double vol = NormVolume(sym, DesiredRawVol(srcVol, srcVol), false);
+   if(vol <= 0.0)
+     {
+      Print("[DST] SKIP ", MakeTag(SRC_POS, ident), ": scaled volume below broker minimum on ", sym, " (source ", DoubleToString(srcVol, 2), ")");
+      AddRow(SRC_POS, ident, DST_POS, 0, srcVol, srcVol, sym);
+      return EX_OK;
+     }
+   if(SymbolInfoDouble(sym, SYMBOL_ASK) <= 0.0 || SymbolInfoDouble(sym, SYMBOL_BID) <= 0.0)
+     {
+      err = "no quote for " + sym;
+      return EX_RETRY;
+     }
+   if(InpMaxSpreadPoints > 0)
+     {
+      long sp = SymbolInfoInteger(sym, SYMBOL_SPREAD);
+      if(sp > InpMaxSpreadPoints)
+        {
+         err = "spread " + IntegerToString((int)sp) + " > max " + IntegerToString(InpMaxSpreadPoints) + " on " + sym;
+         return EX_RETRY;
+        }
+     }
+   double sl2 = InpCopySL ? NormPrice(sym, sl) : 0.0;
+   double tp2 = InpCopyTP ? NormPrice(sym, tp) : 0.0;
+   string why = "";
+   if((sl2 > 0.0 || tp2 > 0.0) && !PositionStopsOk(sym, ptype, sl2, tp2, why))
+     {
+      Print("[DST] NOTE ", MakeTag(SRC_POS, ident), ": ", why, " - opening without SL/TP, reconciliation will apply them when allowed");
+      sl2 = 0.0;
+      tp2 = 0.0;
+     }
+   return SendMarket(ident, sym, ptype, vol, sl2, tp2, srcVol, srcVol, true, err);
+  }
+
+//--- close every Destination position mapped to a Source position and drop the rows
+int CloseRowsFor(const ulong srcId, string &err)
+  {
+   for(int i = ArraySize(g_map) - 1; i >= 0; i--)
+     {
+      if(g_map[i].srcKind != SRC_POS || g_map[i].srcId != srcId)
+         continue;
+      if(g_map[i].dstKind == DST_POS && g_map[i].dstTicket > 0)
+        {
+         int res = ClosePositionTicket(g_map[i].dstTicket, err);
+         if(res != EX_OK)
+            return res;
+        }
+      RemoveRowAt(i);
+     }
+   return EX_OK;
+  }
+
+//--- reduce mapped Destination volume by 'amount'
+int ReduceVolume(const ulong srcId, const double amount, string &err)
+  {
+   double left = amount;
+   for(int i = ArraySize(g_map) - 1; i >= 0 && left > 1e-9; i--)
+     {
+      if(g_map[i].srcKind != SRC_POS || g_map[i].srcId != srcId)
+         continue;
+      if(g_map[i].dstKind != DST_POS || g_map[i].dstTicket == 0)
+         continue;
+      ulong tk = g_map[i].dstTicket;
+      if(!PositionSelectByTicket(tk))
+         continue;
+      string sym = PositionGetString(POSITION_SYMBOL);
+      double v = PositionGetDouble(POSITION_VOLUME);
+      double step = SymbolInfoDouble(sym, SYMBOL_VOLUME_STEP);
+      double vmin = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
+      if(step <= 0.0)
+         step = vmin;
+      double take = MathMin(v, left);
+      if(take >= v - 1e-9)
+        {
+         // whole chunk goes away; another chunk (>= minimum) stays because target >= minimum volume
+         int r1 = ClosePositionTicket(tk, err);
+         if(r1 != EX_OK)
+            return r1;
+         left -= v;
+         RemoveRowAt(i);
+         continue;
+        }
+      double cv = MathFloor(take / step + 1e-9) * step;
+      if(v - cv < vmin - 1e-9)
+         cv = MathFloor((v - vmin) / step + 1e-9) * step;
+      cv = NormalizeDouble(cv, VolDigits(step));
+      if(cv < vmin - 1e-9)
+         continue;
+      int r2 = ClosePartialTicket(tk, cv, err);
+      if(r2 != EX_OK)
+         return r2;
+      left -= cv;
+     }
+   return EX_OK;
+  }
+
+//--- keep Destination volume consistent with the Source volume (partial close / volume change)
+int SyncVolume(const ulong srcId, const double srcVol, string &err)
+  {
+   int first = FindRow(SRC_POS, srcId);
+   if(first < 0)
+      return EX_OK;
+   if(g_map[first].dstKind != DST_POS || g_map[first].dstTicket == 0)
+      return EX_OK;
+   if(g_map[first].srcVolInit <= 0.0)
+     {
+      for(int i = 0; i < ArraySize(g_map); i++)
+         if(g_map[i].srcKind == SRC_POS && g_map[i].srcId == srcId)
+           {
+            g_map[i].srcVolInit = srcVol;
+            g_map[i].srcVolRef = srcVol;
+           }
+      g_mapDirty = true;
+      return EX_OK;
+     }
+   double ref = g_map[first].srcVolRef;
+   if(MathAbs(srcVol - ref) < 1e-8)
+      return EX_OK;
+   string sym = g_map[first].dstSymbol;
+   double live = LiveVolume(SRC_POS, srcId);
+   double target = NormVolume(sym, DesiredRawVol(srcVol, g_map[first].srcVolInit), true);
+   if(srcVol < ref)
+     {
+      if(!InpCopyPartialClose)
+        {
+         YM_Log("partial close of " + (string)srcId + " ignored (InpCopyPartialClose=false)");
+         SetVolRef(SRC_POS, srcId, srcVol);
+         return EX_OK;
+        }
+      if(live > target + 1e-9)
+        {
+         int res = ReduceVolume(srcId, live - target, err);
+         if(res != EX_OK)
+            return res;
+        }
+      SetVolRef(SRC_POS, srcId, srcVol);
+      return EX_OK;
+     }
+   //--- Source volume increased (netting Source adding to a position)
+   if(target > live + 1e-9)
+     {
+      double add = NormVolume(sym, target - live, false);
+      if(add > 0.0)
+        {
+         ulong tk = 0;
+         int ptype = POSITION_TYPE_BUY;
+         double curSL = 0.0, curTP = 0.0;
+         for(int i = 0; i < ArraySize(g_map); i++)
+            if(g_map[i].srcKind == SRC_POS && g_map[i].srcId == srcId && g_map[i].dstTicket > 0 && PositionSelectByTicket(g_map[i].dstTicket))
+              {
+               tk = g_map[i].dstTicket;
+               ptype = (int)PositionGetInteger(POSITION_TYPE);
+               curSL = PositionGetDouble(POSITION_SL);
+               curTP = PositionGetDouble(POSITION_TP);
+               break;
+              }
+         if(tk == 0)
+            return EX_OK;
+         if(InpMaxSpreadPoints > 0 && SymbolInfoInteger(sym, SYMBOL_SPREAD) > InpMaxSpreadPoints)
+           {
+            err = "spread too high for volume increase on " + sym;
+            return EX_RETRY;
+           }
+         string why = "";
+         double s2 = curSL, t2 = curTP;
+         if(!PositionStopsOk(sym, ptype, s2, t2, why))
+           {
+            s2 = 0.0;
+            t2 = 0.0;
+           }
+         int res = SendMarket(srcId, sym, ptype, add, s2, t2, g_map[first].srcVolInit, srcVol, false, err);
+         if(res != EX_OK)
+            return res;
+        }
+     }
+   SetVolRef(SRC_POS, srcId, srcVol);
+   return EX_OK;
+  }
+
+int SyncSLTP(const ulong srcId, const double sl, const double tp, string &err)
+  {
    if(!InpCopySL && !InpCopyTP)
-   {
-      outMsg = "SL and TP copy disabled";
-      return true;
-   }
+      return EX_OK;
+   int worst = EX_OK;
+   for(int i = 0; i < ArraySize(g_map); i++)
+     {
+      if(g_map[i].srcKind != SRC_POS || g_map[i].srcId != srcId)
+         continue;
+      if(g_map[i].dstKind != DST_POS || g_map[i].dstTicket == 0)
+         continue;
+      int res = ModifyPositionSLTP(g_map[i].dstTicket, sl, tp, err);
+      if(res != EX_OK)
+         worst = res;
+     }
+   return worst;
+  }
 
-   ulong liveTicket = 0;
-   long liveId = 0;
-   double liveVol = 0.0;
-   if(!FindLivePositionByCommentOrId("", destPosId, liveTicket, liveId, liveVol))
-   {
-      if(PositionSelectByTicket(destTicket))
-         liveTicket = destTicket;
-      else
-      {
-         outMsg = "Position not found for SL/TP modify";
-         return false;
-      }
-   }
+int SyncPositionState(const ulong srcId, const double srcVol, const double sl, const double tp, string &err)
+  {
+   int r1 = SyncVolume(srcId, srcVol, err);
+   int r2 = SyncSLTP(srcId, sl, tp, err);
+   if(r1 != EX_OK)
+      return r1;
+   return r2;
+  }
 
-   if(!PositionSelectByTicket(liveTicket))
-   {
-      outMsg = "Failed selecting position ticket";
-      return false;
-   }
+//+------------------------------------------------------------------+
+//| Pending orders                                                   |
+//+------------------------------------------------------------------+
+int OpenCopyPending(const ulong ticket, const string srcSym, const int otype, const double srcVol, const double price,
+                    const double stopLimit, const double sl, const double tp, const int expType, const long expGmt, string &err)
+  {
+   string sym = MapSymbol(srcSym);
+   int dk = 0;
+   ulong dt = 0;
+   if(FindRow(SRC_ORD, ticket) >= 0)
+      return EX_OK;
+   if(FindDestByTag(SRC_ORD, ticket, dk, dt))
+     {
+      AddRow(SRC_ORD, ticket, dk, dt, srcVol, srcVol, sym);
+      YM_Log("idempotent: " + MakeTag(SRC_ORD, ticket) + " already exists on Destination (ticket " + (string)dt + ") - not re-created");
+      return EX_OK;
+     }
+   int ii = FindIntent(SRC_ORD, ticket);
+   if(ii >= 0 && RecoverIntent(ii) == 1)
+      return EX_OK;
 
-   bool isBuy = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY);
-   double currSL = PositionGetDouble(POSITION_SL);
-   double currTP = PositionGetDouble(POSITION_TP);
-   double refPrice = isBuy ? SymbolInfoDouble(destSym, SYMBOL_BID) : SymbolInfoDouble(destSym, SYMBOL_ASK);
+   if(!PrepareSymbol(sym, err))
+      return EX_FAIL;
+   if(!TradeModeAllows(sym, IsBuyOrderType(otype)))
+     {
+      err = "trade direction not allowed on " + sym;
+      return EX_FAIL;
+     }
+   double vol = NormVolume(sym, DesiredRawVol(srcVol, srcVol), false);
+   if(vol <= 0.0)
+     {
+      Print("[DST] SKIP pending ", MakeTag(SRC_ORD, ticket), ": scaled volume below broker minimum on ", sym);
+      AddRow(SRC_ORD, ticket, DST_ORD, 0, srcVol, srcVol, sym);
+      return EX_OK;
+     }
+   double vmax = SymbolInfoDouble(sym, SYMBOL_VOLUME_MAX);
+   if(vmax > 0.0 && vol > vmax)
+     {
+      Print("[DST] NOTE pending ", MakeTag(SRC_ORD, ticket), ": volume clamped to broker maximum ", DoubleToString(vmax, 2));
+      vol = vmax;
+     }
+   double px = NormPrice(sym, price);
+   double lp = NormPrice(sym, stopLimit);
+   string why = "";
+   if(!PendingPriceOk(sym, otype, px, lp, why))
+     {
+      err = "pending " + MakeTag(SRC_ORD, ticket) + ": " + why;
+      return EX_RETRY;
+     }
+   double sl2 = InpCopySL ? NormPrice(sym, sl) : 0.0;
+   double tp2 = InpCopyTP ? NormPrice(sym, tp) : 0.0;
+   if((sl2 > 0.0 || tp2 > 0.0) && !PendingStopsOk(sym, otype, px, lp, sl2, tp2))
+     {
+      Print("[DST] NOTE pending ", MakeTag(SRC_ORD, ticket), ": SL/TP violate stops level - placed without SL/TP");
+      sl2 = 0.0;
+      tp2 = 0.0;
+     }
+   ENUM_ORDER_TYPE_TIME ttype = ORDER_TIME_GTC;
+   datetime expTime = 0;
+   AdaptExpiration(sym, expType, expGmt, ttype, expTime);
+   string tag = MakeTag(SRC_ORD, ticket);
 
-   if(IsFreezeLevelViolated(destSym, refPrice, currSL, currTP))
-   {
-      outMsg = "Modify blocked by broker Freeze Level";
-      return false;
-   }
+   AddIntent(SRC_ORD, ticket, sym, otype, vol);
+   if(!SaveMapping())
+     {
+      err = "cannot persist write-ahead intent: " + g_lastErr;
+      RemoveIntent(SRC_ORD, ticket);
+      return EX_RETRY;
+     }
+   PrepareTrade(sym);
+   ResetLastError();
+   double limitArg = (otype == ORDER_TYPE_BUY_STOP_LIMIT || otype == ORDER_TYPE_SELL_STOP_LIMIT) ? lp : 0.0;
+   bool sent = g_trade.OrderOpen(sym, (ENUM_ORDER_TYPE)otype, vol, limitArg, px, sl2, tp2, ttype, expTime, tag);
+   uint rc = g_trade.ResultRetcode();
+   if(sent && IsOkRc(rc))
+     {
+      ulong ot = g_trade.ResultOrder();
+      AddRow(SRC_ORD, ticket, DST_ORD, ot, srcVol, srcVol, sym);
+      RemoveIntent(SRC_ORD, ticket);
+      g_okOps++;
+      YM_Log("placed pending " + sym + " vol=" + DoubleToString(vol, 2) + " price=" + DoubleToString(px, 5) + " tag=" + tag + " dest order=" + (string)ot);
+      SaveMapping();
+      return EX_OK;
+     }
+   int res = ClassifyResult(err);
+   if(res == EX_OK)
+      res = EX_RETRY;
+   err = "pending " + tag + " " + sym + ": " + err;
+   if(!IsUncertainRc(rc))
+      RemoveIntent(SRC_ORD, ticket);
+   return res;
+  }
 
-   double newSL = InpCopySL ? srcSL : currSL;
-   double newTP = InpCopyTP ? srcTP : currTP;
-   SanitizeStopsForMarket(destSym, isBuy, refPrice, newSL, newTP);
+int SyncPendingOrder(const int ri, const double price, const double stopLimit, const double sl, const double tp,
+                     const int expType, const long expGmt, string &err)
+  {
+   if(ri < 0 || ri >= ArraySize(g_map))
+      return EX_OK;
+   if(g_map[ri].dstKind != DST_ORD || g_map[ri].dstTicket == 0)
+      return EX_OK;
+   ulong tk = g_map[ri].dstTicket;
+   if(!OrderSelect(tk))
+      return EX_OK;
+   string sym = OrderGetString(ORDER_SYMBOL);
+   int otype = (int)OrderGetInteger(ORDER_TYPE);
+   double curP = OrderGetDouble(ORDER_PRICE_OPEN);
+   double curSL = OrderGetDouble(ORDER_SL);
+   double curTP = OrderGetDouble(ORDER_TP);
+   double curLim = OrderGetDouble(ORDER_PRICE_STOPLIMIT);
+   ENUM_ORDER_TYPE_TIME curT = (ENUM_ORDER_TYPE_TIME)OrderGetInteger(ORDER_TYPE_TIME);
+   datetime curE = (datetime)OrderGetInteger(ORDER_TIME_EXPIRATION);
 
-   int digits = (int)SymbolInfoInteger(destSym, SYMBOL_DIGITS);
-   double pt = SymbolInfoDouble(destSym, SYMBOL_POINT);
-   newSL = (newSL > 0.0) ? NormalizeDouble(newSL, digits) : 0.0;
-   newTP = (newTP > 0.0) ? NormalizeDouble(newTP, digits) : 0.0;
+   double px = NormPrice(sym, price);
+   double lp = (otype == ORDER_TYPE_BUY_STOP_LIMIT || otype == ORDER_TYPE_SELL_STOP_LIMIT) ? NormPrice(sym, stopLimit) : 0.0;
+   double sl2 = InpCopySL ? NormPrice(sym, sl) : curSL;
+   double tp2 = InpCopyTP ? NormPrice(sym, tp) : curTP;
+   ENUM_ORDER_TYPE_TIME ttype = ORDER_TIME_GTC;
+   datetime expTime = 0;
+   AdaptExpiration(sym, expType, expGmt, ttype, expTime);
 
-   if(MathAbs(newSL - currSL) < pt * 0.5 && MathAbs(newTP - currTP) < pt * 0.5)
-   {
-      outMsg = "SL/TP already synchronized";
-      return true;
-   }
+   bool same = PriceEq(sym, px, curP) && PriceEq(sym, sl2, curSL) && PriceEq(sym, tp2, curTP) && ttype == curT && expTime == curE;
+   if(same && lp > 0.0)
+      same = PriceEq(sym, lp, curLim);
+   if(same)
+      return EX_OK;
+   if(PendingFrozenSelected())
+     {
+      err = "modify pending " + (string)tk + ": inside freeze level";
+      return EX_RETRY;
+     }
+   string why = "";
+   if(!PriceEq(sym, px, curP) && !PendingPriceOk(sym, otype, px, lp, why))
+     {
+      err = "modify pending " + (string)tk + ": " + why;
+      return EX_RETRY;
+     }
+   if((sl2 > 0.0 || tp2 > 0.0) && !PendingStopsOk(sym, otype, px, lp, sl2, tp2))
+     {
+      err = "modify pending " + (string)tk + ": SL/TP violate stops level";
+      return EX_RETRY;
+     }
+   PrepareTrade(sym);
+   ResetLastError();
+   bool sent = g_trade.OrderModify(tk, px, sl2, tp2, ttype, expTime, lp);
+   uint rc = g_trade.ResultRetcode();
+   if((sent && IsOkRc(rc)) || (int)rc == TRADE_RETCODE_NO_CHANGES)
+     {
+      g_okOps++;
+      YM_Log("modified Destination pending order " + (string)tk + " price=" + DoubleToString(px, 5));
+      return EX_OK;
+     }
+   int res = ClassifyResult(err);
+   if(res == EX_OK)
+      res = EX_RETRY;
+   err = "modify pending " + (string)tk + ": " + err;
+   return res;
+  }
 
-   m_trade.SetExpertMagicNumber((ulong)InpCopyMagicNumber);
-
-   for(int attempt = 1; attempt <= InpMaxRetry + 1; attempt++)
-   {
-      if(m_trade.PositionModify(liveTicket, newSL, newTP))
-      {
-         uint ret = m_trade.ResultRetcode();
-         if(ret == TRADE_RETCODE_DONE)
-         {
-            outMsg = StringFormat("Modified SL=%.5f TP=%.5f", newSL, newTP);
-            return true;
-         }
-      }
-      outMsg = StringFormat("Modify failed ret=%u (%s)", m_trade.ResultRetcode(), m_trade.ResultRetcodeDescription());
-      if(attempt <= InpMaxRetry)
-         Sleep(InpRetryIntervalMs);
-   }
-
-   return false;
-}
-
-bool ExecuteOpenPending(long eventId, long sourceId, const string srcSym, int ordTypeInt,
-                        double srcVol, double priceOpen, double stopLimit,
-                        double srcSL, double srcTP, int typeTimeInt, datetime expiration,
-                        ulong &outTicket, string &outDestSym, double &outDestVol, string &outMsg)
-{
-   outDestSym = ResolveDestinationSymbol(srcSym);
-   if(StringLen(outDestSym) == 0)
-   {
-      outMsg = "Symbol not found: " + srcSym;
-      return false;
-   }
-
-   ENUM_ORDER_TYPE ordType = (ENUM_ORDER_TYPE)ordTypeInt;
-   bool isBuy = (ordType == ORDER_TYPE_BUY_LIMIT || ordType == ORDER_TYPE_BUY_STOP || ordType == ORDER_TYPE_BUY_STOP_LIMIT);
-
-   if(!CheckSymbolTradePermission(outDestSym, isBuy))
-   {
-      outMsg = "Trading disabled for pending symbol: " + outDestSym;
-      return false;
-   }
-
-   outDestVol = CalculateDestinationVolume(outDestSym, srcVol);
-   int digits = (int)SymbolInfoInteger(outDestSym, SYMBOL_DIGITS);
-   double normPrice = NormalizeDouble(priceOpen, digits);
-   double normLimit = (stopLimit > 0.0) ? NormalizeDouble(stopLimit, digits) : 0.0;
-   double sl = InpCopySL ? srcSL : 0.0;
-   double tp = InpCopyTP ? srcTP : 0.0;
-   double refForStops = (normLimit > 0.0) ? normLimit : normPrice;
-   SanitizeStopsForMarket(outDestSym, isBuy, refForStops, sl, tp);
-
-   ENUM_ORDER_TYPE_TIME typeTime = (ENUM_ORDER_TYPE_TIME)typeTimeInt;
-   string tagComment = BuildOrderComment(eventId, sourceId);
-
-   m_trade.SetExpertMagicNumber((ulong)InpCopyMagicNumber);
-   m_trade.SetDeviationInPoints((ulong)InpMaxSlippagePoints);
-   m_trade.SetTypeFilling(GetBrokerFillingMode(outDestSym));
-
-   for(int attempt = 1; attempt <= InpMaxRetry + 1; attempt++)
-   {
-      if(m_trade.OrderOpen(outDestSym, ordType, outDestVol, normLimit, normPrice, sl, tp, typeTime, expiration, tagComment))
-      {
-         uint ret = m_trade.ResultRetcode();
-         if(ret == TRADE_RETCODE_DONE || ret == TRADE_RETCODE_PLACED)
-         {
-            outTicket = m_trade.ResultOrder();
-            if(outTicket == 0)
-               FindLiveOrderByComment(tagComment, outTicket);
-            outMsg = StringFormat("Pending opened %s @ %.5f (ticket %I64u)", outDestSym, normPrice, outTicket);
-            return true;
-         }
-      }
-      outMsg = StringFormat("Pending open failed ret=%u (%s)", m_trade.ResultRetcode(), m_trade.ResultRetcodeDescription());
-      if(attempt <= InpMaxRetry)
-         Sleep(InpRetryIntervalMs);
-   }
-
-   return false;
-}
-
-bool ExecuteModifyPending(ulong destTicket, const string destSym, double priceOpen, double stopLimit,
-                          double srcSL, double srcTP, int typeTimeInt, datetime expiration, string &outMsg)
-{
-   if(!OrderSelect(destTicket))
-   {
-      outMsg = "Pending order not found on Destination";
-      return false;
-   }
-
-   ENUM_ORDER_TYPE ordType = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
-   bool isBuy = (ordType == ORDER_TYPE_BUY_LIMIT || ordType == ORDER_TYPE_BUY_STOP || ordType == ORDER_TYPE_BUY_STOP_LIMIT);
-
-   int digits = (int)SymbolInfoInteger(destSym, SYMBOL_DIGITS);
-   double normPrice = NormalizeDouble(priceOpen, digits);
-   double normLimit = (stopLimit > 0.0) ? NormalizeDouble(stopLimit, digits) : 0.0;
-   double currSL = OrderGetDouble(ORDER_SL);
-   double currTP = OrderGetDouble(ORDER_TP);
-   double sl = InpCopySL ? srcSL : currSL;
-   double tp = InpCopyTP ? srcTP : currTP;
-   double refForStops = (normLimit > 0.0) ? normLimit : normPrice;
-   SanitizeStopsForMarket(destSym, isBuy, refForStops, sl, tp);
-
-   ENUM_ORDER_TYPE_TIME typeTime = (ENUM_ORDER_TYPE_TIME)typeTimeInt;
-   m_trade.SetExpertMagicNumber((ulong)InpCopyMagicNumber);
-
-   for(int attempt = 1; attempt <= InpMaxRetry + 1; attempt++)
-   {
-      if(m_trade.OrderModify(destTicket, normPrice, sl, tp, typeTime, expiration, normLimit))
-      {
-         uint ret = m_trade.ResultRetcode();
-         if(ret == TRADE_RETCODE_DONE || ret == TRADE_RETCODE_PLACED)
-         {
-            outMsg = StringFormat("Pending %I64u modified @ %.5f", destTicket, normPrice);
-            return true;
-         }
-      }
-      outMsg = StringFormat("Pending modify failed ret=%u (%s)", m_trade.ResultRetcode(), m_trade.ResultRetcodeDescription());
-      if(attempt <= InpMaxRetry)
-         Sleep(InpRetryIntervalMs);
-   }
-
-   return false;
-}
-
-bool ExecuteDeletePending(ulong destTicket, string &outMsg)
-{
-   if(!OrderSelect(destTicket))
-   {
-      outMsg = "Pending order already removed";
-      return true;
-   }
-
-   m_trade.SetExpertMagicNumber((ulong)InpCopyMagicNumber);
-
-   for(int attempt = 1; attempt <= InpMaxRetry + 1; attempt++)
-   {
-      if(m_trade.OrderDelete(destTicket))
-      {
-         uint ret = m_trade.ResultRetcode();
-         if(ret == TRADE_RETCODE_DONE || ret == TRADE_RETCODE_PLACED)
-         {
-            outMsg = StringFormat("Pending %I64u deleted", destTicket);
-            return true;
-         }
-      }
-      outMsg = StringFormat("Pending delete failed ret=%u (%s)", m_trade.ResultRetcode(), m_trade.ResultRetcodeDescription());
-      if(attempt <= InpMaxRetry)
-         Sleep(InpRetryIntervalMs);
-   }
-
-   return false;
-}
-
-bool RecoverInFlightEvent(const SEventAudit &aud)
-{
-   string tagComment = BuildOrderComment(aud.eventId, aud.sourceId);
-
-   ulong livePosTicket = 0;
-   long livePosId = 0;
-   double livePosVol = 0.0;
-   if(FindLivePositionByCommentOrId(tagComment, 0, livePosTicket, livePosId, livePosVol))
-   {
-      PositionSelectByTicket(livePosTicket);
-      string dSym = PositionGetString(POSITION_SYMBOL);
-      int dir = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? 1 : -1;
-      UpsertMap("POS", aud.sourceId, livePosTicket, livePosId, "", dSym, dir,
-                livePosVol, livePosVol, PositionGetDouble(POSITION_SL), PositionGetDouble(POSITION_TP),
-                PositionGetDouble(POSITION_PRICE_OPEN), "ACTIVE");
-      UpsertAudit(aud.eventId, aud.eventType, aud.sourceId, "SUCCESS", livePosTicket, aud.attempts, "Recovered live position after crash");
-      return true;
-   }
-
-   ulong liveOrdTicket = 0;
-   if(FindLiveOrderByComment(tagComment, liveOrdTicket))
-   {
-      OrderSelect(liveOrdTicket);
-      string dSym = OrderGetString(ORDER_SYMBOL);
-      ENUM_ORDER_TYPE oType = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
-      int dir = (oType == ORDER_TYPE_BUY_LIMIT || oType == ORDER_TYPE_BUY_STOP || oType == ORDER_TYPE_BUY_STOP_LIMIT) ? 1 : -1;
-      double oVol = OrderGetDouble(ORDER_VOLUME_CURRENT);
-      UpsertMap("ORD", aud.sourceId, liveOrdTicket, 0, "", dSym, dir,
-                oVol, oVol, OrderGetDouble(ORDER_SL), OrderGetDouble(ORDER_TP),
-                OrderGetDouble(ORDER_PRICE_OPEN), "ACTIVE");
-      UpsertAudit(aud.eventId, aud.eventType, aud.sourceId, "SUCCESS", liveOrdTicket, aud.attempts, "Recovered live pending after crash");
-      return true;
-   }
-
-   ulong histOrder = 0;
-   long histPosId = 0;
-   if(FindDealInHistoryByComment(tagComment, histOrder, histPosId))
-   {
-      UpsertAudit(aud.eventId, aud.eventType, aud.sourceId, "SUCCESS", histOrder, aud.attempts, "Recovered closed deal from history");
-      return true;
-   }
-
-   return false;
-}
-
-void RecoverCrashState()
-{
-   int total = ArraySize(g_audits);
-   bool modified = false;
-
-   for(int i = 0; i < total; i++)
-   {
-      if(g_audits[i].status == "PROCESSING")
-      {
-         LogMsg(StringFormat("Recovering in-flight Event #%I64d (%s)", g_audits[i].eventId, g_audits[i].eventType));
-         if(RecoverInFlightEvent(g_audits[i]))
-            modified = true;
-      }
-   }
-
-   if(modified)
-      SaveMappingAndAudit();
-}
-
-void ProcessSingleEvent(const SSrcEvent &ev)
-{
-   if(InpSourceMagicFilter != 0 && ev.magic != InpSourceMagicFilter)
-   {
-      UpsertAudit(ev.eventId, ev.eventType, ev.sourceId, "SUCCESS", 0, 0, "Filtered by magic");
+//--- verify / convert one mapping row against the live Destination (no row removal here)
+void RefreshOneRow(const int i)
+  {
+   if(i < 0 || i >= ArraySize(g_map))
       return;
-   }
-
-   int audIdx = FindAuditIndex(ev.eventId);
-   if(audIdx >= 0)
-   {
-      if(g_audits[audIdx].status == "SUCCESS")
+   if(g_map[i].dstKind == DST_NET || g_map[i].dstTicket == 0)
+      return;
+   long nowGmt = (long)TimeGMT();
+   ulong t = g_map[i].dstTicket;
+   if(g_map[i].dstKind == DST_POS)
+     {
+      if(PositionSelectByTicket(t))
+        {
+         g_map[i].missSince = 0;
          return;
-      if(g_audits[audIdx].status == "PROCESSING")
-      {
-         if(RecoverInFlightEvent(g_audits[audIdx]))
+        }
+      if(!YM_PositionClosedInHistory(t))
+        {
+         if(g_map[i].missSince == 0)
+            g_map[i].missSince = nowGmt;
+         if(nowGmt - g_map[i].missSince < 30)
             return;
-      }
-   }
-
-   int prevAttempts = (audIdx >= 0) ? g_audits[audIdx].attempts : 0;
-   UpsertAudit(ev.eventId, ev.eventType, ev.sourceId, "PROCESSING", 0, prevAttempts + 1, "Executing");
-   SaveMappingAndAudit();
-
-   bool ok = false;
-   ulong resultTicket = 0;
-   string resultMsg = "";
-
-   if(ev.eventType == "POS_OPEN")
-   {
-      if(!InpCopyMarketPositions)
-      {
-         UpsertAudit(ev.eventId, ev.eventType, ev.sourceId, "SUCCESS", 0, prevAttempts + 1, "Market copy disabled");
-         return;
-      }
-
-      int existingMap = FindMapIndex("POS", ev.sourceId);
-      if(existingMap >= 0 && g_maps[existingMap].status == "ACTIVE")
-      {
-         UpsertAudit(ev.eventId, ev.eventType, ev.sourceId, "SUCCESS", g_maps[existingMap].destTicket, prevAttempts + 1, "Duplicate POS_OPEN prevented");
-         return;
-      }
-
-      long destPosId = 0;
-      string destSym = "";
-      double destVol = 0.0;
-      int dir = (ev.tradeType == POSITION_TYPE_BUY) ? 1 : -1;
-
-      ok = ExecuteOpenMarket(ev.eventId, ev.sourceId, ev.symbol, ev.tradeType, ev.volume, ev.sl, ev.tp,
-                             resultTicket, destPosId, destSym, destVol, resultMsg);
-      if(ok)
-      {
-         UpsertMap("POS", ev.sourceId, resultTicket, destPosId, ev.symbol, destSym, dir,
-                   ev.volume, destVol, ev.sl, ev.tp, ev.price, "ACTIVE");
-      }
-   }
-   else if(ev.eventType == "ORD_TRIGGERED")
-   {
-      int ordMapIdx = FindMapIndex("ORD", ev.sourceId);
-      if(ordMapIdx >= 0 && g_maps[ordMapIdx].status == "ACTIVE")
-      {
-         ulong mappedOrdTicket = g_maps[ordMapIdx].destTicket;
-         string destSym = g_maps[ordMapIdx].destSymbol;
-         int dir = g_maps[ordMapIdx].direction;
-
-         if(OrderSelect(mappedOrdTicket))
-         {
-            string delMsg = "";
-            ExecuteDeletePending(mappedOrdTicket, delMsg);
-            g_maps[ordMapIdx].status = "CLOSED";
-
-            if(InpCopyMarketPositions)
-            {
-               long destPosId = 0;
-               double destVol = 0.0;
-               ok = ExecuteOpenMarket(ev.eventId, ev.sourceId, ev.symbol, ev.tradeType, ev.volume, ev.sl, ev.tp,
-                                      resultTicket, destPosId, destSym, destVol, resultMsg);
-               if(ok)
-                  UpsertMap("POS", ev.sourceId, resultTicket, destPosId, ev.symbol, destSym, dir,
-                            ev.volume, destVol, ev.sl, ev.tp, ev.price, "ACTIVE");
-            }
-            else
-            {
-               ok = true;
-               resultMsg = "Pending deleted on trigger; market copy disabled";
-            }
-         }
-         else
-         {
-            ulong livePosTicket = 0;
-            long livePosId = 0;
-            double livePosVol = 0.0;
-            if(FindLivePositionByCommentOrId("", (long)mappedOrdTicket, livePosTicket, livePosId, livePosVol))
-            {
-               g_maps[ordMapIdx].status = "CLOSED";
-               UpsertMap("POS", ev.sourceId, livePosTicket, livePosId, ev.symbol, destSym, dir,
-                         ev.volume, livePosVol, ev.sl, ev.tp, ev.price, "ACTIVE");
-               ok = true;
-               resultTicket = livePosTicket;
-               resultMsg = "Promoted triggered pending order to active position";
-            }
-            else if(InpCopyMarketPositions)
-            {
-               g_maps[ordMapIdx].status = "CLOSED";
-               long destPosId = 0;
-               double destVol = 0.0;
-               ok = ExecuteOpenMarket(ev.eventId, ev.sourceId, ev.symbol, ev.tradeType, ev.volume, ev.sl, ev.tp,
-                                      resultTicket, destPosId, destSym, destVol, resultMsg);
-               if(ok)
-                  UpsertMap("POS", ev.sourceId, resultTicket, destPosId, ev.symbol, destSym, dir,
-                            ev.volume, destVol, ev.sl, ev.tp, ev.price, "ACTIVE");
-            }
-         }
-      }
-      else if(InpCopyMarketPositions)
-      {
-         long destPosId = 0;
-         string destSym = "";
-         double destVol = 0.0;
-         int dir = (ev.tradeType == POSITION_TYPE_BUY) ? 1 : -1;
-         ok = ExecuteOpenMarket(ev.eventId, ev.sourceId, ev.symbol, ev.tradeType, ev.volume, ev.sl, ev.tp,
-                                resultTicket, destPosId, destSym, destVol, resultMsg);
-         if(ok)
-            UpsertMap("POS", ev.sourceId, resultTicket, destPosId, ev.symbol, destSym, dir,
-                      ev.volume, destVol, ev.sl, ev.tp, ev.price, "ACTIVE");
-      }
-      else
-      {
-         ok = true;
-         resultMsg = "Ignored ORD_TRIGGERED (market copy disabled)";
-      }
-   }
-   else if(ev.eventType == "POS_CLOSE")
-   {
-      int mapIdx = FindMapIndex("POS", ev.sourceId);
-      if(mapIdx < 0 || g_maps[mapIdx].status != "ACTIVE")
-      {
-         ok = true;
-         resultMsg = "No active mapped position to close";
-      }
-      else
-      {
-         ok = ExecuteCloseMarket(g_maps[mapIdx].destTicket, g_maps[mapIdx].destPosId,
-                                 g_maps[mapIdx].destSymbol, g_maps[mapIdx].destVol, resultMsg);
-         if(ok)
-         {
-            resultTicket = g_maps[mapIdx].destTicket;
-            g_maps[mapIdx].status = "CLOSED";
-            g_maps[mapIdx].destVol = 0.0;
-            g_maps[mapIdx].updatedTime = TimeLocal();
-         }
-      }
-   }
-   else if(ev.eventType == "POS_PARTIAL_CLOSE")
-   {
-      int mapIdx = FindMapIndex("POS", ev.sourceId);
-      if(mapIdx < 0 || g_maps[mapIdx].status != "ACTIVE")
-      {
-         ok = false;
-         resultMsg = "Missing mapping for partial close";
-      }
-      else
-      {
-         double remDestVol = g_maps[mapIdx].destVol;
-         ok = ExecutePartialClose(g_maps[mapIdx].destTicket, g_maps[mapIdx].destPosId,
-                                  g_maps[mapIdx].destSymbol, ev.volume, ev.auxVolume,
-                                  g_maps[mapIdx].destVol, remDestVol, resultMsg);
-         if(ok)
-         {
-            resultTicket = g_maps[mapIdx].destTicket;
-            g_maps[mapIdx].srcVol = MathMax(0.0, ev.auxVolume - ev.volume);
-            g_maps[mapIdx].destVol = remDestVol;
-            g_maps[mapIdx].updatedTime = TimeLocal();
-         }
-      }
-   }
-   else if(ev.eventType == "POS_SCALE_IN")
-   {
-      if(!InpCopyMarketPositions)
-      {
-         ok = true;
-         resultMsg = "Scale-in skipped (market copy disabled)";
-      }
-      else
-      {
-         long destPosId = 0;
-         string destSym = "";
-         double addDestVol = 0.0;
-         int dir = (ev.tradeType == POSITION_TYPE_BUY) ? 1 : -1;
-
-         ok = ExecuteOpenMarket(ev.eventId, ev.sourceId, ev.symbol, ev.tradeType, ev.volume, ev.sl, ev.tp,
-                                resultTicket, destPosId, destSym, addDestVol, resultMsg);
-         if(ok)
-         {
-            int mapIdx = FindMapIndex("POS", ev.sourceId);
-            if(mapIdx >= 0 && g_maps[mapIdx].status == "ACTIVE")
-            {
-               g_maps[mapIdx].srcVol += ev.volume;
-               g_maps[mapIdx].destVol += addDestVol;
-               g_maps[mapIdx].updatedTime = TimeLocal();
-            }
-            else
-            {
-               UpsertMap("POS", ev.sourceId, resultTicket, destPosId, ev.symbol, destSym, dir,
-                         ev.volume, addDestVol, ev.sl, ev.tp, ev.price, "ACTIVE");
-            }
-         }
-      }
-   }
-   else if(ev.eventType == "POS_MOD_SL" || ev.eventType == "POS_MOD_TP" || ev.eventType == "POS_MOD_SLTP")
-   {
-      int mapIdx = FindMapIndex("POS", ev.sourceId);
-      if(mapIdx < 0 || g_maps[mapIdx].status != "ACTIVE")
-      {
-         ok = false;
-         resultMsg = "Missing mapping for SL/TP modify";
-      }
-      else
-      {
-         ok = ExecuteModifyPosition(g_maps[mapIdx].destTicket, g_maps[mapIdx].destPosId,
-                                    g_maps[mapIdx].destSymbol, ev.sl, ev.tp, resultMsg);
-         if(ok)
-         {
-            resultTicket = g_maps[mapIdx].destTicket;
-            g_maps[mapIdx].lastSL = ev.sl;
-            g_maps[mapIdx].lastTP = ev.tp;
-            g_maps[mapIdx].updatedTime = TimeLocal();
-         }
-      }
-   }
-   else if(ev.eventType == "ORD_OPEN")
-   {
-      if(!InpCopyPendingOrders)
-      {
-         UpsertAudit(ev.eventId, ev.eventType, ev.sourceId, "SUCCESS", 0, prevAttempts + 1, "Pending copy disabled");
-         return;
-      }
-
-      int existingMap = FindMapIndex("ORD", ev.sourceId);
-      if(existingMap >= 0 && g_maps[existingMap].status == "ACTIVE")
-      {
-         UpsertAudit(ev.eventId, ev.eventType, ev.sourceId, "SUCCESS", g_maps[existingMap].destTicket, prevAttempts + 1, "Duplicate ORD_OPEN prevented");
-         return;
-      }
-
-      string destSym = "";
-      double destVol = 0.0;
-      ENUM_ORDER_TYPE oType = (ENUM_ORDER_TYPE)ev.tradeType;
-      int dir = (oType == ORDER_TYPE_BUY_LIMIT || oType == ORDER_TYPE_BUY_STOP || oType == ORDER_TYPE_BUY_STOP_LIMIT) ? 1 : -1;
-
-      ok = ExecuteOpenPending(ev.eventId, ev.sourceId, ev.symbol, ev.tradeType, ev.volume,
-                              ev.price, ev.stopLimit, ev.sl, ev.tp, ev.typeTime, ev.expiration,
-                              resultTicket, destSym, destVol, resultMsg);
-      if(ok)
-      {
-         UpsertMap("ORD", ev.sourceId, resultTicket, 0, ev.symbol, destSym, dir,
-                   ev.volume, destVol, ev.sl, ev.tp, ev.price, "ACTIVE");
-      }
-   }
-   else if(ev.eventType == "ORD_MODIFY")
-   {
-      int mapIdx = FindMapIndex("ORD", ev.sourceId);
-      if(mapIdx < 0 || g_maps[mapIdx].status != "ACTIVE")
-      {
-         ok = false;
-         resultMsg = "Missing mapping for pending modify";
-      }
-      else
-      {
-         ok = ExecuteModifyPending(g_maps[mapIdx].destTicket, g_maps[mapIdx].destSymbol,
-                                   ev.price, ev.stopLimit, ev.sl, ev.tp, ev.typeTime, ev.expiration, resultMsg);
-         if(ok)
-         {
-            resultTicket = g_maps[mapIdx].destTicket;
-            g_maps[mapIdx].lastPrice = ev.price;
-            g_maps[mapIdx].lastSL = ev.sl;
-            g_maps[mapIdx].lastTP = ev.tp;
-            g_maps[mapIdx].updatedTime = TimeLocal();
-         }
-      }
-   }
-   else if(ev.eventType == "ORD_DELETE")
-   {
-      int mapIdx = FindMapIndex("ORD", ev.sourceId);
-      if(mapIdx < 0 || g_maps[mapIdx].status != "ACTIVE")
-      {
-         ok = true;
-         resultMsg = "No active mapped pending order to delete";
-      }
-      else
-      {
-         ok = ExecuteDeletePending(g_maps[mapIdx].destTicket, resultMsg);
-         if(ok)
-         {
-            resultTicket = g_maps[mapIdx].destTicket;
-            g_maps[mapIdx].status = "CLOSED";
-            g_maps[mapIdx].updatedTime = TimeLocal();
-         }
-      }
-   }
-   else
-   {
-      ok = true;
-      resultMsg = "Unknown event ignored: " + ev.eventType;
-   }
-
-   if(ok)
-   {
-      g_successOps++;
-      UpsertAudit(ev.eventId, ev.eventType, ev.sourceId, "SUCCESS", resultTicket, prevAttempts + 1, resultMsg);
-      LogMsg(StringFormat("Event #%I64d [%s] SUCCESS: %s", ev.eventId, ev.eventType, resultMsg));
-   }
-   else
-   {
-      g_failedOps++;
-      SetLastErrorMsg(StringFormat("Event #%I64d [%s] FAILED: %s", ev.eventId, ev.eventType, resultMsg));
-      UpsertAudit(ev.eventId, ev.eventType, ev.sourceId, "FAILED", resultTicket, prevAttempts + 1, resultMsg);
-   }
-
-   SaveMappingAndAudit();
-}
-
-void ReadSourceStatus()
-{
-   g_srcHealth.online = false;
-   g_srcHealth.terminalConnected = false;
-
-   string lines[];
-   int count = 0;
-   if(!ReadValidatedLines(FILE_STATUS, lines, count) || count < 1)
-   {
-      g_srcHealth.statusLabel = "OFFLINE (NO STATUS FILE)";
+        }
+      Print("[DST] Destination position ", t, " (", MakeTag(g_map[i].srcKind, g_map[i].srcId), ") was closed independently (SL/TP/manual/stop-out) - will NOT be re-opened");
+      g_map[i].dstTicket = 0;
+      g_map[i].missSince = 0;
+      g_mapDirty = true;
       return;
-   }
-
-   string cols[];
-   int c = StringSplit(lines[0], '|', cols);
-   if(c < 10 || cols[0] != "STATUS")
-   {
-      g_srcHealth.statusLabel = "OFFLINE (INVALID STATUS)";
+     }
+   //--- DST_ORD
+   if(OrderSelect(t))
+     {
+      g_map[i].missSince = 0;
       return;
-   }
-
-   g_srcHealth.heartbeatLocal    = (datetime)StringToInteger(cols[1]);
-   g_srcHealth.terminalConnected = (StringToInteger(cols[3]) == 1);
-   g_srcHealth.login             = StringToInteger(cols[4]);
-   g_srcHealth.marginMode        = StringToInteger(cols[5]);
-   g_srcHealth.posCount          = (int)StringToInteger(cols[6]);
-   g_srcHealth.ordCount          = (int)StringToInteger(cols[7]);
-   g_srcHealth.seqId             = StringToInteger(cols[8]);
-   g_srcHealth.lastEventId       = StringToInteger(cols[9]);
-
-   int maxStaleSec = MathMax(5, (InpSyncIntervalMs * 10) / 1000);
-   long age = (long)(TimeLocal() - g_srcHealth.heartbeatLocal);
-
-   if(age > maxStaleSec)
-   {
-      g_srcHealth.online = false;
-      g_srcHealth.statusLabel = StringFormat("STALE (%I64ds DELAY)", age);
-   }
-   else if(!g_srcHealth.terminalConnected)
-   {
-      g_srcHealth.online = false;
-      g_srcHealth.statusLabel = "SOURCE_DISCONNECTED";
-   }
+     }
+   ulong posId = 0;
+   bool resolved = false;
+   bool filled = false;
+   if(HistoryOrderSelect(t))
+     {
+      ENUM_ORDER_STATE st = (ENUM_ORDER_STATE)HistoryOrderGetInteger(t, ORDER_STATE);
+      if(st == ORDER_STATE_FILLED || st == ORDER_STATE_PARTIAL)
+        {
+         filled = true;
+         posId = (ulong)HistoryOrderGetInteger(t, ORDER_POSITION_ID);
+         resolved = true;
+        }
+      else
+         if(st == ORDER_STATE_CANCELED || st == ORDER_STATE_EXPIRED || st == ORDER_STATE_REJECTED)
+            resolved = true;
+     }
+   if(filled && !g_netting)
+     {
+      ulong alt = 0;
+      if(posId > 0 && PositionSelectByTicket(posId))
+        {
+         g_map[i].dstKind = DST_POS;
+         g_map[i].dstTicket = posId;
+         g_map[i].missSince = 0;
+         g_mapDirty = true;
+         YM_Log("pending " + (string)t + " filled on Destination -> position " + (string)posId);
+         return;
+        }
+      if(FindUnmappedPositionByTag(SRC_ORD, g_map[i].srcId, alt))
+        {
+         g_map[i].dstKind = DST_POS;
+         g_map[i].dstTicket = alt;
+         g_map[i].missSince = 0;
+         g_mapDirty = true;
+         return;
+        }
+      if(posId > 0 && !YM_PositionClosedInHistory(posId))
+        {
+         if(g_map[i].missSince == 0)
+            g_map[i].missSince = nowGmt;
+         if(nowGmt - g_map[i].missSince < 10)
+            return;
+        }
+     }
    else
-   {
-      g_srcHealth.online = true;
-      string srcMode = (g_srcHealth.marginMode == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING) ? "HEDGING" : "NETTING";
-      g_srcHealth.statusLabel = StringFormat("ONLINE (Login %I64d | %s)", g_srcHealth.login, srcMode);
-   }
-}
+      if(!resolved)
+        {
+         if(g_map[i].missSince == 0)
+            g_map[i].missSince = nowGmt;
+         if(nowGmt - g_map[i].missSince < 30)
+            return;
+        }
+   //--- order finished without a live position: keep tombstone so it is not recreated
+   g_map[i].dstKind = DST_POS;
+   g_map[i].dstTicket = 0;
+   g_map[i].missSince = 0;
+   g_mapDirty = true;
+  }
 
-void ProcessEventsQueue()
-{
-   string lines[];
-   int count = 0;
-   if(!ReadValidatedLines(FILE_EVENTS, lines, count))
-      return;
+void RefreshMapping()
+  {
+   for(int i = 0; i < ArraySize(g_map); i++)
+      RefreshOneRow(i);
+  }
 
-   long highestConfirmedId = g_lastProcessedEventId;
+//--- source order was filled: link the order row to the position row (or drop a still-waiting Destination pending)
+int LinkOrderToPosition(const ulong orderId, const ulong posId, string &err)
+  {
+   if(orderId == 0)
+      return EX_OK;
+   int ri = FindRow(SRC_ORD, orderId);
+   if(ri < 0)
+      return EX_OK;
+   RefreshOneRow(ri);
+   if(g_map[ri].dstKind == DST_ORD && g_map[ri].dstTicket > 0)
+     {
+      if(OrderSelect(g_map[ri].dstTicket))
+        {
+         YM_Log("Source order " + (string)orderId + " filled; Destination pending still waiting -> removing it, position follows at market");
+         int res = DeleteDestPending(g_map[ri].dstTicket, err);
+         if(res != EX_OK)
+            return res;
+         RemoveRowAt(ri);
+         return EX_OK;
+        }
+      err = "waiting for Destination pending " + (string)g_map[ri].dstTicket + " state to resolve";
+      return EX_WAIT;
+     }
+   //--- Destination pending already filled (live position) or tombstone
+   if(g_netting || posId == 0 || FindRow(SRC_POS, posId) >= 0)
+     {
+      RemoveRowAt(ri);
+      return EX_OK;
+     }
+   g_map[ri].srcKind = SRC_POS;
+   g_map[ri].srcId = posId;
+   g_mapDirty = true;
+   YM_Log("order row " + (string)orderId + " converted to position row " + (string)posId);
+   return EX_OK;
+  }
 
-   for(int i = 0; i < count; i++)
-   {
-      string cols[];
-      int c = StringSplit(lines[i], '|', cols);
-      if(c < 17 || cols[0] != "EVT")
-         continue;
+//--- remove the Destination counterpart of a vanished/cancelled Source order
+int RemoveOrderCopy(const int ri, string &err)
+  {
+   if(ri < 0 || ri >= ArraySize(g_map))
+      return EX_OK;
+   if(g_map[ri].dstTicket > 0)
+     {
+      if(g_map[ri].dstKind == DST_ORD)
+        {
+         int res = DeleteDestPending(g_map[ri].dstTicket, err);
+         if(res != EX_OK)
+            return res;
+        }
+      else
+         if(g_map[ri].dstKind == DST_POS && !g_netting)
+           {
+            if(InpReconcileClose)
+              {
+               Print("[DST] Source pending ", g_map[ri].srcId, " was cancelled but Destination copy already filled -> closing position ", g_map[ri].dstTicket);
+               int res = ClosePositionTicket(g_map[ri].dstTicket, err);
+               if(res != EX_OK)
+                  return res;
+              }
+           }
+     }
+   RemoveRowAt(ri);
+   return EX_OK;
+  }
 
-      SSrcEvent ev;
-      ev.eventId    = StringToInteger(cols[1]);
-      ev.eventType  = cols[2];
-      ev.sourceId   = StringToInteger(cols[3]);
-      ev.symbol     = cols[4];
-      ev.tradeType  = (int)StringToInteger(cols[5]);
-      ev.volume     = StringToDouble(cols[6]);
-      ev.auxVolume  = StringToDouble(cols[7]);
-      ev.price      = StringToDouble(cols[8]);
-      ev.stopLimit  = StringToDouble(cols[9]);
-      ev.sl         = StringToDouble(cols[10]);
-      ev.tp         = StringToDouble(cols[11]);
-      ev.typeTime   = (int)StringToInteger(cols[12]);
-      ev.expiration = (datetime)StringToInteger(cols[13]);
-      ev.magic      = StringToInteger(cols[14]);
-      ev.eventTime  = (datetime)StringToInteger(cols[15]);
-      ev.comment    = cols[16];
-
-      if(ev.eventId <= g_lastProcessedEventId)
-         continue;
-
-      ProcessSingleEvent(ev);
-
-      if(ev.eventId > highestConfirmedId)
-         highestConfirmedId = ev.eventId;
-   }
-
-   if(highestConfirmedId > g_lastProcessedEventId)
-   {
-      g_lastProcessedEventId = highestConfirmedId;
-      SaveMappingAndAudit();
-      WriteAck(g_lastProcessedEventId);
-   }
-}
-
-int FindSrcPosInSnap(const SSrcPos &arr[], long posId)
-{
-   int n = ArraySize(arr);
+//+------------------------------------------------------------------+
+//| NETTING account handling                                         |
+//+------------------------------------------------------------------+
+int NetFind(SNetItem &items[], const string sym)
+  {
+   int n = ArraySize(items);
    for(int i = 0; i < n; i++)
-   {
-      if(arr[i].posId == posId)
+      if(items[i].sym == sym)
          return i;
-   }
    return -1;
-}
+  }
 
-int FindSrcOrdInSnap(const SSrcOrd &arr[], ulong ticket)
-{
-   int n = ArraySize(arr);
-   for(int i = 0; i < n; i++)
-   {
-      if(arr[i].ticket == ticket)
-         return i;
-   }
-   return -1;
-}
+int NetAdd(SNetItem &items[], const string sym)
+  {
+   int n = ArraySize(items);
+   ArrayResize(items, n + 1);
+   items[n].sym = sym;
+   items[n].desired = 0.0;
+   items[n].cnt = 0;
+   items[n].sl = 0.0;
+   items[n].tp = 0.0;
+   items[n].slConflict = false;
+   items[n].tpConflict = false;
+   return n;
+  }
 
-void ReconcileWithSnapshot()
-{
-   if(!g_srcHealth.online)
-      return;
+double NetPosVolume(const string sym, ulong &ticket)
+  {
+   ticket = 0;
+   if(!PositionSelect(sym))
+      return 0.0;
+   ticket = (ulong)PositionGetInteger(POSITION_TICKET);
+   double v = PositionGetDouble(POSITION_VOLUME);
+   if((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_SELL)
+      v = -v;
+   return v;
+  }
 
-   if((TimeLocal() - g_lastReconcileTime) < 3)
-      return;
+int NettingSyncSymbol(SNetItem &it, string &err)
+  {
+   string sym = it.sym;
+   string why = "";
+   if(!PrepareSymbol(sym, why))
+     {
+      err = why;
+      return EX_FAIL;
+     }
+   ulong tk = 0;
+   double actual = NetPosVolume(sym, tk);
+   double mag = NormVolume(sym, MathAbs(it.desired), false);
+   double target = (it.desired >= 0.0) ? mag : -mag;
+   double delta = target - actual;
+   double step = SymbolInfoDouble(sym, SYMBOL_VOLUME_STEP);
+   if(step <= 0.0)
+      step = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
 
-   string lines[];
-   int count = 0;
-   if(!ReadValidatedLines(FILE_SNAPSHOT, lines, count) || count < 1)
-      return;
-
-   string hCols[];
-   int hc = StringSplit(lines[0], '|', hCols);
-   if(hc < 8 || hCols[0] != "SNAP")
-      return;
-
-   long snapSeq = StringToInteger(hCols[1]);
-   datetime snapTs = (datetime)StringToInteger(hCols[2]);
-   long snapLogin = StringToInteger(hCols[3]);
-   long snapLastEventId = StringToInteger(hCols[7]);
-
-   if(snapLogin != g_srcHealth.login || (TimeLocal() - snapTs) > 10)
-      return;
-
-   if(snapLastEventId > g_lastProcessedEventId)
-      return;
-
-   SSrcPos snapPos[];
-   SSrcOrd snapOrd[];
-   int posCount = 0;
-   int ordCount = 0;
-
-   for(int i = 1; i < count; i++)
-   {
-      string cols[];
-      int c = StringSplit(lines[i], '|', cols);
-      if(c < 2)
-         continue;
-
-      if(cols[0] == "POS" && c >= 12)
-      {
-         ArrayResize(snapPos, posCount + 1);
-         snapPos[posCount].posId     = StringToInteger(cols[1]);
-         snapPos[posCount].ticket    = (ulong)StringToInteger(cols[2]);
-         snapPos[posCount].symbol    = cols[3];
-         snapPos[posCount].type      = (int)StringToInteger(cols[4]);
-         snapPos[posCount].volume    = StringToDouble(cols[5]);
-         snapPos[posCount].openPrice = StringToDouble(cols[6]);
-         snapPos[posCount].sl        = StringToDouble(cols[7]);
-         snapPos[posCount].tp        = StringToDouble(cols[8]);
-         snapPos[posCount].magic     = StringToInteger(cols[9]);
-         snapPos[posCount].openTime  = (datetime)StringToInteger(cols[10]);
-         snapPos[posCount].comment   = cols[11];
-         posCount++;
-      }
-      else if(cols[0] == "ORD" && c >= 14)
-      {
-         ArrayResize(snapOrd, ordCount + 1);
-         snapOrd[ordCount].ticket         = (ulong)StringToInteger(cols[1]);
-         snapOrd[ordCount].symbol         = cols[2];
-         snapOrd[ordCount].type           = (int)StringToInteger(cols[3]);
-         snapOrd[ordCount].volume         = StringToDouble(cols[4]);
-         snapOrd[ordCount].priceOpen      = StringToDouble(cols[5]);
-         snapOrd[ordCount].priceStopLimit = StringToDouble(cols[6]);
-         snapOrd[ordCount].sl             = StringToDouble(cols[7]);
-         snapOrd[ordCount].tp             = StringToDouble(cols[8]);
-         snapOrd[ordCount].typeTime       = (int)StringToInteger(cols[9]);
-         snapOrd[ordCount].expiration     = (datetime)StringToInteger(cols[10]);
-         snapOrd[ordCount].magic          = StringToInteger(cols[11]);
-         snapOrd[ordCount].setupTime      = (datetime)StringToInteger(cols[12]);
-         snapOrd[ordCount].comment        = cols[13];
-         ordCount++;
-      }
-   }
-
-   bool mapChanged = false;
-   int totalMaps = ArraySize(g_maps);
-
-   for(int i = 0; i < totalMaps; i++)
-   {
-      if(g_maps[i].status != "ACTIVE")
-         continue;
-
-      if(g_maps[i].kind == "POS")
-      {
-         int sIdx = FindSrcPosInSnap(snapPos, g_maps[i].sourceId);
-         if(sIdx < 0)
-         {
-            string msg = "";
-            if(ExecuteCloseMarket(g_maps[i].destTicket, g_maps[i].destPosId, g_maps[i].destSymbol, g_maps[i].destVol, msg))
-            {
-               g_maps[i].status = "CLOSED";
-               g_maps[i].destVol = 0.0;
-               g_maps[i].updatedTime = TimeLocal();
-               g_successOps++;
-               mapChanged = true;
-               LogMsg(StringFormat("Reconcile closed orphan POS SrcID=%I64d", g_maps[i].sourceId));
-            }
-         }
-         else
-         {
-            ulong liveTicket = 0;
-            long liveId = 0;
-            double liveVol = 0.0;
-            if(!FindLivePositionByCommentOrId("", g_maps[i].destPosId, liveTicket, liveId, liveVol) && !PositionSelectByTicket(g_maps[i].destTicket))
-            {
-               g_maps[i].status = "CLOSED";
-               g_maps[i].destVol = 0.0;
-               g_maps[i].updatedTime = TimeLocal();
-               mapChanged = true;
-               LogMsg(StringFormat("Reconcile marked closed Dest POS SrcID=%I64d", g_maps[i].sourceId));
-            }
+   if(MathAbs(delta) >= step * 0.5)
+     {
+      if(target == 0.0 && tk > 0)
+        {
+         int rc0 = ClosePositionTicket(tk, err);
+         if(rc0 != EX_OK)
+            return rc0;
+        }
+      else
+        {
+         bool isBuy = (delta > 0.0);
+         if(!TradeModeAllows(sym, isBuy))
+           {
+            err = "trade direction not allowed on " + sym;
+            return EX_FAIL;
+           }
+         if(InpMaxSpreadPoints > 0 && SymbolInfoInteger(sym, SYMBOL_SPREAD) > InpMaxSpreadPoints)
+           {
+            err = "spread too high on " + sym;
+            return EX_RETRY;
+           }
+         double left = NormVolume(sym, MathAbs(delta), false);
+         if(left <= 0.0)
+           {
+            YM_Log("netting " + sym + ": required change below broker minimum volume, nothing sent");
+           }
+         double vmax = SymbolInfoDouble(sym, SYMBOL_VOLUME_MAX);
+         if(vmax <= 0.0)
+            vmax = left;
+         while(left > 0.0)
+           {
+            double chunk = NormVolume(sym, MathMin(left, vmax), false);
+            if(chunk <= 0.0)
+               break;
+            PrepareTrade(sym);
+            ResetLastError();
+            bool sent = false;
+            if(isBuy)
+               sent = g_trade.Buy(chunk, sym, 0.0, 0.0, 0.0, "YMNET");
             else
-            {
-               double pt = SymbolInfoDouble(g_maps[i].destSymbol, SYMBOL_POINT);
-               if(pt <= 0.0)
-                  pt = 0.00001;
-               bool slDiff = InpCopySL && (MathAbs(snapPos[sIdx].sl - g_maps[i].lastSL) > pt * 0.5);
-               bool tpDiff = InpCopyTP && (MathAbs(snapPos[sIdx].tp - g_maps[i].lastTP) > pt * 0.5);
-               if(slDiff || tpDiff)
-               {
-                  string modMsg = "";
-                  if(ExecuteModifyPosition(g_maps[i].destTicket, g_maps[i].destPosId, g_maps[i].destSymbol, snapPos[sIdx].sl, snapPos[sIdx].tp, modMsg))
-                  {
-                     g_maps[i].lastSL = snapPos[sIdx].sl;
-                     g_maps[i].lastTP = snapPos[sIdx].tp;
-                     g_maps[i].updatedTime = TimeLocal();
-                     g_successOps++;
-                     mapChanged = true;
-                  }
-               }
-            }
-         }
-      }
-      else if(g_maps[i].kind == "ORD")
-      {
-         int oIdx = FindSrcOrdInSnap(snapOrd, (ulong)g_maps[i].sourceId);
-         if(oIdx < 0)
-         {
-            string msg = "";
-            if(ExecuteDeletePending(g_maps[i].destTicket, msg))
-            {
-               g_maps[i].status = "CLOSED";
-               g_maps[i].updatedTime = TimeLocal();
-               g_successOps++;
-               mapChanged = true;
-               LogMsg(StringFormat("Reconcile removed orphan ORD SrcID=%I64d", g_maps[i].sourceId));
-            }
-         }
-         else if(!OrderSelect(g_maps[i].destTicket))
-         {
-            g_maps[i].status = "CLOSED";
-            g_maps[i].updatedTime = TimeLocal();
-            mapChanged = true;
-         }
-      }
-   }
+               sent = g_trade.Sell(chunk, sym, 0.0, 0.0, 0.0, "YMNET");
+            uint rc = g_trade.ResultRetcode();
+            if(sent && IsOkRc(rc))
+              {
+               g_okOps++;
+               YM_Log("netting " + sym + ": " + (isBuy ? "BUY " : "SELL ") + DoubleToString(chunk, 2) + " (target net " + DoubleToString(target, 2) + ")");
+               left -= chunk;
+               continue;
+              }
+            int res = ClassifyResult(err);
+            if(res == EX_OK)
+               res = EX_RETRY;
+            err = "netting " + sym + ": " + err;
+            return res;
+           }
+        }
+     }
 
-   if(InpCopyMarketPositions)
-   {
-      for(int i = 0; i < posCount; i++)
-      {
-         if(InpSourceMagicFilter != 0 && snapPos[i].magic != InpSourceMagicFilter)
-            continue;
+   //--- SL/TP only when unambiguous (all Source positions of this symbol agree)
+   if(it.cnt > 0 && (InpCopySL || InpCopyTP))
+     {
+      double dummy = NetPosVolume(sym, tk);
+      if(tk > 0 && MathAbs(dummy) > 0.0)
+        {
+         double wantSL = InpCopySL ? it.sl : PositionGetDouble(POSITION_SL);
+         double wantTP = InpCopyTP ? it.tp : PositionGetDouble(POSITION_TP);
+         if(it.slConflict)
+            wantSL = PositionGetDouble(POSITION_SL);
+         if(it.tpConflict)
+            wantTP = PositionGetDouble(POSITION_TP);
+         int rs = ModifyPositionSLTP(tk, wantSL, wantTP, err);
+         if(rs != EX_OK)
+            return rs;
+        }
+     }
+   return EX_OK;
+  }
 
-         int mIdx = FindMapIndex("POS", snapPos[i].posId);
-         if(mIdx < 0)
-         {
-            ulong outTicket = 0;
-            long outPosId = 0;
-            string destSym = "";
-            double destVol = 0.0;
-            string msg = "";
-            int dir = (snapPos[i].type == POSITION_TYPE_BUY) ? 1 : -1;
-
-            if(ExecuteOpenMarket(0, snapPos[i].posId, snapPos[i].symbol, snapPos[i].type,
-                                 snapPos[i].volume, snapPos[i].sl, snapPos[i].tp,
-                                 outTicket, outPosId, destSym, destVol, msg))
-            {
-               UpsertMap("POS", snapPos[i].posId, outTicket, outPosId, snapPos[i].symbol, destSym, dir,
-                         snapPos[i].volume, destVol, snapPos[i].sl, snapPos[i].tp, snapPos[i].openPrice, "ACTIVE");
-               g_successOps++;
-               mapChanged = true;
-               LogMsg(StringFormat("Reconcile synced missing POS SrcID=%I64d", snapPos[i].posId));
-            }
-         }
-      }
-   }
-
-   if(InpCopyPendingOrders)
-   {
-      for(int i = 0; i < ordCount; i++)
-      {
-         if(InpSourceMagicFilter != 0 && snapOrd[i].magic != InpSourceMagicFilter)
-            continue;
-
-         int mIdx = FindMapIndex("ORD", (long)snapOrd[i].ticket);
-         if(mIdx < 0)
-         {
-            ulong outTicket = 0;
-            string destSym = "";
-            double destVol = 0.0;
-            string msg = "";
-            ENUM_ORDER_TYPE oType = (ENUM_ORDER_TYPE)snapOrd[i].type;
-            int dir = (oType == ORDER_TYPE_BUY_LIMIT || oType == ORDER_TYPE_BUY_STOP || oType == ORDER_TYPE_BUY_STOP_LIMIT) ? 1 : -1;
-
-            if(ExecuteOpenPending(0, (long)snapOrd[i].ticket, snapOrd[i].symbol, snapOrd[i].type,
-                                  snapOrd[i].volume, snapOrd[i].priceOpen, snapOrd[i].priceStopLimit,
-                                  snapOrd[i].sl, snapOrd[i].tp, snapOrd[i].typeTime, snapOrd[i].expiration,
-                                  outTicket, destSym, destVol, msg))
-            {
-               UpsertMap("ORD", (long)snapOrd[i].ticket, outTicket, 0, snapOrd[i].symbol, destSym, dir,
-                         snapOrd[i].volume, destVol, snapOrd[i].sl, snapOrd[i].tp, snapOrd[i].priceOpen, "ACTIVE");
-               g_successOps++;
-               mapChanged = true;
-               LogMsg(StringFormat("Reconcile synced missing ORD SrcID=%I64u", snapOrd[i].ticket));
-            }
-         }
-      }
-   }
-
-   g_lastSnapshotSeq = snapSeq;
-   g_lastReconcileTime = TimeLocal();
-   if(mapChanged)
-      SaveMappingAndAudit();
-}
-
-void UpdateNettingWarning()
-{
-   if(!IsNettingAccount())
-   {
-      g_nettingWarning = "";
-      return;
-   }
-
-   if(g_srcHealth.online && g_srcHealth.marginMode == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
-      g_nettingWarning = "WARNING: Destination NETTING vs Source HEDGING (Multi-pos same symbol will net)";
-   else
-      g_nettingWarning = "NOTICE: Destination Account is NETTING mode";
-}
-
-void UpdateChartComment()
-{
-   long login = AccountInfoInteger(ACCOUNT_LOGIN);
-   string modeStr = IsNettingAccount() ? "NETTING" : "HEDGING";
-   string stateStr = InpCopierEnabled ? "ENABLED" : "PAUSED";
-
-   int activePos = 0;
-   int activeOrd = 0;
-   int total = ArraySize(g_maps);
-   for(int i = 0; i < total; i++)
-   {
-      if(g_maps[i].status != "ACTIVE")
+int NettingSyncAll(string &err)
+  {
+   if(!g_snapValid)
+      return EX_WAIT;
+   SNetItem items[];
+   string warn = "";
+   int np = ArraySize(g_sPos);
+   for(int i = 0; i < np; i++)
+     {
+      if(!InpCopyMarketPositions || !PassMagic(g_sPos[i].magic))
          continue;
-      if(g_maps[i].kind == "POS")
-         activePos++;
-      else if(g_maps[i].kind == "ORD")
-         activeOrd++;
-   }
+      string sym = MapSymbol(g_sPos[i].symbol);
+      int ri = FindRow(SRC_POS, g_sPos[i].ident);
+      if(ri < 0)
+         ri = AddRow(SRC_POS, g_sPos[i].ident, DST_NET, 0, g_sPos[i].volume, g_sPos[i].volume, sym);
+      double raw = DesiredRawVol(g_sPos[i].volume, g_map[ri].srcVolInit);
+      double sgn = (g_sPos[i].type == POSITION_TYPE_BUY) ? 1.0 : -1.0;
+      int k = NetFind(items, sym);
+      if(k < 0)
+         k = NetAdd(items, sym);
+      items[k].desired += sgn * raw;
+      items[k].cnt++;
+      if(items[k].cnt == 1)
+        {
+         items[k].sl = g_sPos[i].sl;
+         items[k].tp = g_sPos[i].tp;
+        }
+      else
+        {
+         if(MathAbs(items[k].sl - g_sPos[i].sl) > 1e-9)
+            items[k].slConflict = true;
+         if(MathAbs(items[k].tp - g_sPos[i].tp) > 1e-9)
+            items[k].tpConflict = true;
+        }
+     }
+   for(int k = 0; k < ArraySize(items); k++)
+      if(items[k].cnt > 1)
+         warn += items[k].sym + "(" + IntegerToString(items[k].cnt) + " Source positions merged) ";
+   //--- symbols whose Source positions are gone: target 0
+   for(int r = 0; r < ArraySize(g_map); r++)
+      if(g_map[r].srcKind == SRC_POS && g_map[r].dstKind == DST_NET && FindSnapPos(g_map[r].srcId) < 0)
+         if(NetFind(items, g_map[r].dstSymbol) < 0)
+            NetAdd(items, g_map[r].dstSymbol);
+   int worst = EX_OK;
+   for(int k = 0; k < ArraySize(items); k++)
+     {
+      string e2 = "";
+      int res = NettingSyncSymbol(items[k], e2);
+      if(res != EX_OK)
+        {
+         worst = res;
+         err = e2;
+        }
+     }
+   if(worst == EX_OK)
+      for(int r = ArraySize(g_map) - 1; r >= 0; r--)
+         if(g_map[r].srcKind == SRC_POS && g_map[r].dstKind == DST_NET && FindSnapPos(g_map[r].srcId) < 0)
+            RemoveRowAt(r);
+   g_netWarn = warn;
+   return worst;
+  }
 
-   string syncStr = (g_lastSyncTime > 0) ? TimeToString(g_lastSyncTime, TIME_DATE | TIME_SECONDS) : "N/A";
-   string lotMode = (InpFixedLot > 0.0) ? StringFormat("Fixed %.2f", InpFixedLot) : StringFormat("Mult %.2fx", InpLotMultiplier);
+int NettingEventSync(SEvent &ev, string &err)
+  {
+   if(!g_snapValid || g_snapLastSeq < ev.seq)
+     {
+      err = "waiting for snapshot to include event " + (string)ev.seq;
+      return EX_WAIT;
+     }
+   return NettingSyncAll(err);
+  }
 
-   string text = StringFormat(
-      "=== YANAMIKU MT5 TRADE COPIER (%s) ===\n"
-      "Destination Login    : %I64d (%s | Lot: %s)\n"
-      "Source Connection    : %s\n"
-      "Copied Positions     : %d\n"
-      "Pending Orders       : %d\n"
-      "Successful Operations: %d\n"
-      "Failed Operations    : %d\n"
-      "Last Sync Time       : %s (Last Evt #%I64d)\n"
-      "Last Error           : %s",
-      stateStr,
-      login,
-      modeStr,
-      lotMode,
-      g_srcHealth.statusLabel,
-      activePos,
-      activeOrd,
-      g_successOps,
-      g_failedOps,
-      syncStr,
-      g_lastProcessedEventId,
-      g_lastError
-   );
+//+------------------------------------------------------------------+
+//| Event handlers                                                   |
+//+------------------------------------------------------------------+
+int ExecPosOpen(SEvent &ev, string &err)
+  {
+   if(!InpCopyMarketPositions || !PassMagic(ev.magic))
+      return EX_OK;
+   if(g_netting)
+      return NettingEventSync(ev, err);
+   if(FindRow(SRC_POS, ev.id) >= 0)
+      return EX_OK;
+   if(EventObsolete(SRC_POS, ev.seq, ev.id))
+     {
+      YM_Log("event " + (string)ev.seq + " POS_OPEN " + (string)ev.id + " is obsolete (position no longer on Source) - skipped");
+      return EX_OK;
+     }
+   int res = LinkOrderToPosition(ev.id2, ev.id, err);
+   if(res != EX_OK)
+      return res;
+   if(FindRow(SRC_POS, ev.id) >= 0)
+      return EX_OK;
+   return OpenCopyPosition(ev.id, ev.id2, ev.symbol, ev.otype, ev.vol, ev.sl, ev.tp, err);
+  }
 
-   if(StringLen(g_nettingWarning) > 0)
-      text += "\n" + g_nettingWarning;
+int ExecPosClose(SEvent &ev, string &err)
+  {
+   if(!InpCopyMarketPositions || !PassMagic(ev.magic))
+      return EX_OK;
+   if(g_netting)
+      return NettingEventSync(ev, err);
+   int res = LinkOrderToPosition(ev.id2, ev.id, err);
+   if(res != EX_OK)
+      return res;
+   return CloseRowsFor(ev.id, err);
+  }
 
-   Comment(text);
-}
+int ExecPosVolume(SEvent &ev, string &err)
+  {
+   if(!InpCopyMarketPositions || !PassMagic(ev.magic))
+      return EX_OK;
+   if(g_netting)
+      return NettingEventSync(ev, err);
+   if(FindRow(SRC_POS, ev.id) < 0)
+      return EX_OK;
+   return SyncVolume(ev.id, ev.vol, err);
+  }
 
-void RunCopierCycle()
-{
-   if(g_isProcessing)
+int ExecPosModify(SEvent &ev, string &err)
+  {
+   if(!InpCopyMarketPositions || !PassMagic(ev.magic))
+      return EX_OK;
+   if(g_netting)
+      return NettingEventSync(ev, err);
+   if(FindRow(SRC_POS, ev.id) < 0)
+      return EX_OK;
+   return SyncSLTP(ev.id, ev.sl, ev.tp, err);
+  }
+
+int ExecOrdOpen(SEvent &ev, string &err)
+  {
+   if(!InpCopyPendingOrders || !PassMagic(ev.magic))
+      return EX_OK;
+   if(FindRow(SRC_ORD, ev.id) >= 0)
+      return EX_OK;
+   if(EventObsolete(SRC_ORD, ev.seq, ev.id))
+     {
+      YM_Log("event " + (string)ev.seq + " ORD_OPEN " + (string)ev.id + " is obsolete (order no longer on Source) - skipped");
+      return EX_OK;
+     }
+   return OpenCopyPending(ev.id, ev.symbol, ev.otype, ev.vol, ev.price, ev.price2, ev.sl, ev.tp, ev.expType, ev.expGmt, err);
+  }
+
+int ExecOrdModify(SEvent &ev, string &err)
+  {
+   if(!InpCopyPendingOrders || !PassMagic(ev.magic))
+      return EX_OK;
+   int ri = FindRow(SRC_ORD, ev.id);
+   if(ri < 0)
+      return OpenCopyPending(ev.id, ev.symbol, ev.otype, ev.vol, ev.price, ev.price2, ev.sl, ev.tp, ev.expType, ev.expGmt, err);
+   RefreshOneRow(ri);
+   return SyncPendingOrder(ri, ev.price, ev.price2, ev.sl, ev.tp, ev.expType, ev.expGmt, err);
+  }
+
+int ExecOrdDelete(SEvent &ev, string &err)
+  {
+   if(!InpCopyPendingOrders || !PassMagic(ev.magic))
+      return EX_OK;
+   int ri = FindRow(SRC_ORD, ev.id);
+   if(ri < 0)
+      return EX_OK;
+   RefreshOneRow(ri);
+   return RemoveOrderCopy(ri, err);
+  }
+
+int ExecOrdFilled(SEvent &ev, string &err)
+  {
+   if(!InpCopyPendingOrders || !PassMagic(ev.magic))
+      return EX_OK;
+   ulong posId = (ev.id2 > 0) ? ev.id2 : ev.id;
+   return LinkOrderToPosition(ev.id, posId, err);
+  }
+
+int ExecuteEvent(SEvent &ev, string &err)
+  {
+   if(ev.type == "POS_OPEN")
+      return ExecPosOpen(ev, err);
+   if(ev.type == "POS_CLOSE")
+      return ExecPosClose(ev, err);
+   if(ev.type == "POS_PARTIAL" || ev.type == "POS_VOLUME")
+      return ExecPosVolume(ev, err);
+   if(ev.type == "POS_MODIFY")
+      return ExecPosModify(ev, err);
+   if(ev.type == "ORD_OPEN")
+      return ExecOrdOpen(ev, err);
+   if(ev.type == "ORD_MODIFY")
+      return ExecOrdModify(ev, err);
+   if(ev.type == "ORD_DELETE")
+      return ExecOrdDelete(ev, err);
+   if(ev.type == "ORD_FILLED")
+      return ExecOrdFilled(ev, err);
+   Print("[DST] unknown event type '", ev.type, "' (seq ", ev.seq, ") - skipped for forward compatibility");
+   return EX_OK;
+  }
+
+void ProcessEvents()
+  {
+   int n = ArraySize(g_events);
+   for(int i = 0; i < n; i++)
+     {
+      if(g_events[i].seq <= g_ackSeq)
+         continue;
+      if(g_lastSeqSeen > 0 && g_events[i].seq != g_lastSeqSeen + 1 && g_events[i].seq > g_lastSeqSeen)
+         Print("[DST] NOTE: event sequence gap (", g_lastSeqSeen, " -> ", g_events[i].seq, "): snapshot reconciliation will repair any missed change");
+      int si = GetEvState(g_events[i].seq);
+      if(g_evSt[si].status == EV_SUCCESS || g_evSt[si].status == EV_FAILED)
+        {
+         g_ackSeq = g_events[i].seq;
+         g_lastSeqSeen = g_events[i].seq;
+         g_mapDirty = true;
+         continue;
+        }
+      long nowMs = (long)GetTickCount64();
+      if(nowMs < g_evSt[si].nextTryMsc)
+         return;
+      g_evSt[si].status = EV_PROCESSING;
+      string err = "";
+      int res = ExecuteEvent(g_events[i], err);
+      si = GetEvState(g_events[i].seq);
+      if(res == EX_OK)
+        {
+         g_evSt[si].status = EV_SUCCESS;
+         g_ackSeq = g_events[i].seq;
+         g_lastSeqSeen = g_events[i].seq;
+         g_lastSync = TimeLocal();
+         g_mapDirty = true;
+         YM_Log("event " + (string)g_events[i].seq + " " + g_events[i].type + " id=" + (string)g_events[i].id + " -> SUCCESS");
+         continue;
+        }
+      if(res == EX_WAIT)
+        {
+         g_evSt[si].status = EV_PENDING;
+         return;
+        }
+      if(res == EX_RETRY)
+        {
+         g_evSt[si].tries++;
+         if(g_evSt[si].tries < InpMaxRetry)
+           {
+            g_evSt[si].status = EV_PENDING;
+            g_evSt[si].nextTryMsc = nowMs + InpRetryIntervalMs;
+            YM_Log("event " + (string)g_events[i].seq + " " + g_events[i].type + " retry " + IntegerToString(g_evSt[si].tries) + "/" +
+                   IntegerToString(InpMaxRetry) + ": " + err);
+            g_mapDirty = true;
+            return;
+           }
+        }
+      //--- permanent failure or retries exhausted
+      g_evSt[si].status = EV_FAILED;
+      g_ackSeq = g_events[i].seq;
+      g_lastSeqSeen = g_events[i].seq;
+      g_mapDirty = true;
+      RecordFail("event " + (string)g_events[i].seq + " " + g_events[i].type + " id=" + (string)g_events[i].id + " FAILED: " + err +
+                 " (reconciliation will keep trying)");
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Reconciliation                                                   |
+//+------------------------------------------------------------------+
+bool NoPendingEventsUpTo(const ulong seq)
+  {
+   int n = ArraySize(g_events);
+   for(int i = 0; i < n; i++)
+      if(g_events[i].seq > g_ackSeq && g_events[i].seq <= seq)
+         return false;
+   return true;
+  }
+
+bool ReconcileAllowed(string &why)
+  {
+   if(!g_snapValid)
+     {
+      why = "no valid snapshot yet";
+      return false;
+     }
+   if(!g_srcReliable)
+     {
+      why = "Source not online/reliable - reconciliation paused (nothing is closed)";
+      return false;
+     }
+   if((long)TimeGMT() - g_snapGmt > InpSourceTimeoutSec)
+     {
+      why = "snapshot stale - reconciliation paused";
+      return false;
+     }
+   if(!g_evValid || g_evHead < g_snapLastSeq)
+     {
+      why = "events file older than snapshot - waiting";
+      return false;
+     }
+   if(!NoPendingEventsUpTo(g_snapLastSeq))
+     {
+      why = "events still being processed";
+      return false;
+     }
+   return true;
+  }
+
+void ReconcilePositionsHedging()
+  {
+   if(!InpCopyMarketPositions)
       return;
-   g_isProcessing = true;
+   int n = ArraySize(g_sPos);
+   for(int i = 0; i < n; i++)
+     {
+      if(!PassMagic(g_sPos[i].magic))
+         continue;
+      string key = "P" + (string)g_sPos[i].ident;
+      if(!BackoffReady(key))
+         continue;
+      string err = "";
+      int res = EX_OK;
+      int ri = FindRow(SRC_POS, g_sPos[i].ident);
+      if(ri < 0)
+        {
+         res = LinkOrderToPosition(g_sPos[i].origOrder, g_sPos[i].ident, err);
+         if(res == EX_OK && FindRow(SRC_POS, g_sPos[i].ident) < 0)
+            res = OpenCopyPosition(g_sPos[i].ident, g_sPos[i].origOrder, g_sPos[i].symbol, g_sPos[i].type,
+                                   g_sPos[i].volume, g_sPos[i].sl, g_sPos[i].tp, err);
+        }
+      else
+         res = SyncPositionState(g_sPos[i].ident, g_sPos[i].volume, g_sPos[i].sl, g_sPos[i].tp, err);
+      BackoffUpdate(key, res, err);
+     }
+   //--- Destination copies whose Source position no longer exists (only with a fresh, valid snapshot)
+   for(int r = ArraySize(g_map) - 1; r >= 0; r--)
+     {
+      if(r >= ArraySize(g_map))
+         continue;
+      if(g_map[r].srcKind != SRC_POS || g_map[r].dstKind == DST_NET)
+         continue;
+      if(FindSnapPos(g_map[r].srcId) >= 0)
+         continue;
+      ulong sid = g_map[r].srcId;
+      if(g_map[r].dstTicket == 0)
+        {
+         RemoveRowAt(r);
+         continue;
+        }
+      if(!InpReconcileClose)
+         continue;
+      string key = "C" + (string)sid;
+      if(!BackoffReady(key))
+         continue;
+      string err = "";
+      Print("[DST] reconcile: Source position ", sid, " is gone -> closing Destination copy");
+      int res = CloseRowsFor(sid, err);
+      BackoffUpdate(key, res, err);
+     }
+  }
 
-   ReadSourceStatus();
-   UpdateNettingWarning();
+void ReconcileOrders()
+  {
+   if(!InpCopyPendingOrders)
+      return;
+   int n = ArraySize(g_sOrd);
+   for(int i = 0; i < n; i++)
+     {
+      if(!PassMagic(g_sOrd[i].magic))
+         continue;
+      string key = "O" + (string)g_sOrd[i].ticket;
+      if(!BackoffReady(key))
+         continue;
+      string err = "";
+      int res = EX_OK;
+      int ri = FindRow(SRC_ORD, g_sOrd[i].ticket);
+      if(ri < 0)
+         res = OpenCopyPending(g_sOrd[i].ticket, g_sOrd[i].symbol, g_sOrd[i].type, g_sOrd[i].volume, g_sOrd[i].price,
+                               g_sOrd[i].stopLimit, g_sOrd[i].sl, g_sOrd[i].tp, g_sOrd[i].expType, g_sOrd[i].expGmt, err);
+      else
+        {
+         RefreshOneRow(ri);
+         res = SyncPendingOrder(ri, g_sOrd[i].price, g_sOrd[i].stopLimit, g_sOrd[i].sl, g_sOrd[i].tp, g_sOrd[i].expType, g_sOrd[i].expGmt, err);
+        }
+      BackoffUpdate(key, res, err);
+     }
+   //--- rows of orders that no longer exist on Source
+   for(int r = ArraySize(g_map) - 1; r >= 0; r--)
+     {
+      if(r >= ArraySize(g_map))
+         continue;
+      if(g_map[r].srcKind != SRC_ORD)
+         continue;
+      if(FindSnapOrd(g_map[r].srcId) >= 0)
+         continue;
+      ulong oid = g_map[r].srcId;
+      string key = "R" + (string)oid;
+      if(!BackoffReady(key))
+         continue;
+      string err = "";
+      int res = EX_OK;
+      int pi = FindSnapPosByOrigin(oid);
+      if(pi >= 0)
+         res = LinkOrderToPosition(oid, g_sPos[pi].ident, err);
+      else
+        {
+         RefreshOneRow(r);
+         res = RemoveOrderCopy(r, err);
+        }
+      BackoffUpdate(key, res, err);
+     }
+  }
 
-   if(InpCopierEnabled && TerminalInfoInteger(TERMINAL_CONNECTED) == 1 && TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) == 1)
-   {
-      ProcessEventsQueue();
-      ReconcileWithSnapshot();
-      g_lastSyncTime = TimeLocal();
-   }
-   else if(InpCopierEnabled && TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) == 0)
-   {
-      g_lastError = "Algo Trading disabled in MT5 Terminal";
-   }
+//--- fresh start with InpSyncExistingOnStart=false: ignore everything that already exists on Source
+void ApplyBaseline()
+  {
+   if(!g_needBaseline || !g_snapValid || !g_evValid || g_evHead < g_snapLastSeq)
+      return;
+   int np = ArraySize(g_sPos);
+   for(int i = 0; i < np; i++)
+      if(FindRow(SRC_POS, g_sPos[i].ident) < 0)
+         AddRow(SRC_POS, g_sPos[i].ident, g_netting ? DST_NET : DST_POS, 0, g_sPos[i].volume, g_sPos[i].volume, MapSymbol(g_sPos[i].symbol));
+   int no = ArraySize(g_sOrd);
+   for(int i = 0; i < no; i++)
+      if(FindRow(SRC_ORD, g_sOrd[i].ticket) < 0)
+         AddRow(SRC_ORD, g_sOrd[i].ticket, DST_ORD, 0, g_sOrd[i].volume, g_sOrd[i].volume, MapSymbol(g_sOrd[i].symbol));
+   if(g_snapLastSeq > g_ackSeq)
+      g_ackSeq = g_snapLastSeq;
+   g_needBaseline = false;
+   g_mapDirty = true;
+   Print("[DST] baseline applied: ", np, " existing position(s) and ", no, " pending order(s) on Source are IGNORED (InpSyncExistingOnStart=false)");
+  }
 
-   UpdateChartComment();
-   g_isProcessing = false;
-}
+void Reconcile()
+  {
+   string why = "";
+   if(!ReconcileAllowed(why))
+     {
+      return;
+     }
+   RefreshMapping();
+   ReconcileOrders();
+   if(g_netting)
+     {
+      string err = "";
+      int res = NettingSyncAll(err);
+      BackoffUpdate("NET", res, err);
+     }
+   else
+      ReconcilePositionsHedging();
+   //--- events up to the snapshot are all handled: acknowledge the snapshot's sequence
+   if(g_snapLastSeq > g_ackSeq && NoPendingEventsUpTo(g_snapLastSeq))
+     {
+      g_ackSeq = g_snapLastSeq;
+      g_mapDirty = true;
+     }
+   g_lastSync = TimeLocal();
+  }
+
+//+------------------------------------------------------------------+
+//| Status file, chart comment                                       |
+//+------------------------------------------------------------------+
+int CountCopiedPositions()
+  {
+   int c = 0;
+   for(int i = 0; i < ArraySize(g_map); i++)
+      if(g_map[i].srcKind == SRC_POS && g_map[i].dstTicket > 0 && g_map[i].dstKind != DST_ORD)
+         c++;
+   if(g_netting)
+     {
+      c = 0;
+      for(int i = 0; i < ArraySize(g_map); i++)
+         if(g_map[i].srcKind == SRC_POS && g_map[i].dstKind == DST_NET)
+            c++;
+     }
+   return c;
+  }
+
+int CountPendingCopies()
+  {
+   int c = 0;
+   for(int i = 0; i < ArraySize(g_map); i++)
+      if(g_map[i].srcKind == SRC_ORD && g_map[i].dstKind == DST_ORD && g_map[i].dstTicket > 0)
+         c++;
+   return c;
+  }
+
+void WriteDestStatus()
+  {
+   string lines[1];
+   lines[0] = "YMC|" + IntegerToString(YM_PROTO_VERSION) + "|DSTATUS|" + (string)(long)TimeGMT() + "|" + g_state + "|" + (string)g_login + "|" +
+              (string)g_ackSeq + "|" + IntegerToString(CountCopiedPositions()) + "|" + IntegerToString(CountPendingCopies()) + "|" +
+              IntegerToString(g_okOps) + "|" + IntegerToString(g_failOps) + "|" + g_session + "|" + YM_Clean(g_lastErr);
+   if(!YM_WriteFileAtomic("status_dest.dat", lines, 1))
+      YM_Log("cannot write status_dest.dat: " + g_lastErr);
+  }
+
+void UpdateComment(const bool force)
+  {
+   ulong nowMs = GetTickCount64();
+   if(!force && nowMs - g_lastCommentMs < 1000)
+      return;
+   g_lastCommentMs = nowMs;
+   string s = "===== YanaMiku TradeCopier (DESTINATION) =====\n";
+   s += "Destination Account Login : " + (string)g_login + "  [" + g_server + "]  " + (g_netting ? "NETTING" : "HEDGING") + "\n";
+   s += "State                     : " + g_state + (InpCopierEnabled ? "" : "  (InpCopierEnabled=false)") + "\n";
+   s += "Source Connection Status  : " + g_srcMsg + "\n";
+   s += "Source Account            : " + (string)g_srcLogin + "  snapshot seq " + (string)g_snapSeq + "\n";
+   s += "Copied Positions          : " + IntegerToString(CountCopiedPositions()) + "\n";
+   s += "Pending Orders            : " + IntegerToString(CountPendingCopies()) + "\n";
+   s += "Successful Operations     : " + IntegerToString(g_okOps) + "\n";
+   s += "Failed Operations         : " + IntegerToString(g_failOps) + "\n";
+   s += "Last Sync Time            : " + (g_lastSync > 0 ? TimeToString(g_lastSync, TIME_DATE | TIME_SECONDS) : "-") + "\n";
+   s += "Last Acked Event          : " + (string)g_ackSeq + "\n";
+   s += "Last Error                : " + (g_lastErr == "" ? "-" : g_lastErr) + "\n";
+   if(g_blocked)
+      s += "!! BLOCKED: " + g_blockMsg + "\n";
+   if(g_netting)
+     {
+      s += "!! NETTING ACCOUNT: Source positions are merged per symbol on this account (identity cannot be kept).\n";
+      s += "   Net volume is mirrored; SL/TP copied only when all Source positions of a symbol agree.\n";
+      if(g_netWarn != "")
+         s += "   Merged now: " + g_netWarn + "\n";
+     }
+   if(g_snapErr != "" || g_evErr != "")
+      s += "File problem: " + g_snapErr + " " + g_evErr + "\n";
+   Comment(s);
+  }
+
+//+------------------------------------------------------------------+
+//| Safety checks                                                    |
+//+------------------------------------------------------------------+
+void CheckSafety()
+  {
+   g_blocked = false;
+   g_blockMsg = "";
+   if(!g_snapValid)
+      return;
+   if(g_snapLogin == g_login && g_snapServer == YM_Clean(g_server))
+     {
+      g_blocked = true;
+      g_blockMsg = "Source and Destination are the SAME account - nothing will be executed";
+      return;
+     }
+   if(g_mapSrcLogin == 0)
+     {
+      g_mapSrcLogin = g_snapLogin;
+      g_mapDirty = true;
+      return;
+     }
+   if(g_mapSrcLogin != g_snapLogin)
+     {
+      if(InpResetOnSourceChange)
+        {
+         Print("[DST] Source account changed (", g_mapSrcLogin, " -> ", g_snapLogin, "): mapping reset (no positions are closed). Existing copies stay open untouched.");
+         ArrayResize(g_map, 0);
+         ArrayResize(g_intents, 0);
+         ArrayResize(g_evSt, 0);
+         g_ackSeq = 0;
+         g_mapSrcLogin = g_snapLogin;
+         g_mapDirty = true;
+        }
+      else
+        {
+         g_blocked = true;
+         g_blockMsg = "Source account changed (" + (string)g_mapSrcLogin + " -> " + (string)g_snapLogin +
+                      "). Set InpResetOnSourceChange=true to adopt the new Source (nothing is closed).";
+        }
+     }
+   if(g_snapLastSeq > 0 && g_snapLastSeq < g_ackSeq)
+     {
+      Print("[DST] Source sequence regressed (head ", g_snapLastSeq, " < ack ", g_ackSeq, "): ack reset, events will be replayed idempotently");
+      g_ackSeq = 0;
+      g_lastSeqSeen = 0;
+      g_mapDirty = true;
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Main cycle                                                       |
+//+------------------------------------------------------------------+
+void RunCycle()
+  {
+   if(g_inCycle)
+      return;
+   g_inCycle = true;
+   ulong nowMs = GetTickCount64();
+
+   ReadSource();
+   CheckSafety();
+
+   bool connected = (TerminalInfoInteger(TERMINAL_CONNECTED) != 0);
+   bool warm = (nowMs - g_startMs >= 3000);
+
+   if(!InpCopierEnabled)
+      g_state = "PAUSED";
+   else
+      if(g_blocked)
+         g_state = "BLOCKED";
+      else
+         if(!connected)
+            g_state = "DEST_DISCONNECTED";
+         else
+            if(!warm)
+               g_state = "WARMUP";
+            else
+               if(!g_srcReliable)
+                  g_state = "WAIT_SOURCE";
+               else
+                  g_state = "RUNNING";
+
+   bool active = (InpCopierEnabled && !g_blocked && connected && warm);
+   if(active)
+     {
+      ApplyBaseline();
+      if(!g_needBaseline)
+        {
+         ProcessEvents();
+         if(nowMs - g_lastReconMs >= (ulong)InpReconcileIntervalSec * 1000)
+           {
+            Reconcile();
+            g_lastReconMs = nowMs;
+           }
+        }
+      if(g_mapDirty)
+         SaveMapping();
+     }
+   if(nowMs - g_lastStatusMs >= 1000)
+     {
+      WriteDestStatus();
+      g_lastStatusMs = nowMs;
+     }
+   UpdateComment(false);
+   g_inCycle = false;
+  }
+
+//+------------------------------------------------------------------+
+//| Input validation + expert handlers                               |
+//+------------------------------------------------------------------+
+bool ValidateInputs()
+  {
+   bool ok = true;
+   if(InpLotMultiplier <= 0.0 || InpLotMultiplier > 1000.0)
+     {
+      Print("[DST] INIT ERROR: InpLotMultiplier must be in (0, 1000]");
+      ok = false;
+     }
+   if(InpFixedLot < 0.0 || InpFixedLot > 100000.0)
+     {
+      Print("[DST] INIT ERROR: InpFixedLot must be 0 (disabled) or a positive lot size");
+      ok = false;
+     }
+   if(InpCopyMagicNumber < 0)
+     {
+      Print("[DST] INIT ERROR: InpCopyMagicNumber must be >= 0");
+      ok = false;
+     }
+   if(InpSourceMagicFilter < 0)
+     {
+      Print("[DST] INIT ERROR: InpSourceMagicFilter must be >= 0 (0 = all)");
+      ok = false;
+     }
+   if(InpSyncIntervalMs < 50 || InpSyncIntervalMs > 60000)
+     {
+      Print("[DST] INIT ERROR: InpSyncIntervalMs must be 50..60000");
+      ok = false;
+     }
+   if(InpRetryIntervalMs < 100 || InpRetryIntervalMs > 600000)
+     {
+      Print("[DST] INIT ERROR: InpRetryIntervalMs must be 100..600000");
+      ok = false;
+     }
+   if(InpMaxRetry < 1 || InpMaxRetry > 100)
+     {
+      Print("[DST] INIT ERROR: InpMaxRetry must be 1..100");
+      ok = false;
+     }
+   if(InpMaxSlippagePoints < 0 || InpMaxSlippagePoints > 100000)
+     {
+      Print("[DST] INIT ERROR: InpMaxSlippagePoints must be >= 0");
+      ok = false;
+     }
+   if(InpMaxSpreadPoints < 0)
+     {
+      Print("[DST] INIT ERROR: InpMaxSpreadPoints must be >= 0 (0 = off)");
+      ok = false;
+     }
+   if(InpSourceTimeoutSec < 3 || InpSourceTimeoutSec > 3600)
+     {
+      Print("[DST] INIT ERROR: InpSourceTimeoutSec must be 3..3600");
+      ok = false;
+     }
+   if(InpReconcileIntervalSec < 1 || InpReconcileIntervalSec > 3600)
+     {
+      Print("[DST] INIT ERROR: InpReconcileIntervalSec must be 1..3600");
+      ok = false;
+     }
+   if(!InpCopyMarketPositions && !InpCopyPendingOrders)
+     {
+      Print("[DST] INIT ERROR: both InpCopyMarketPositions and InpCopyPendingOrders are false - nothing to copy");
+      ok = false;
+     }
+   return ok;
+  }
 
 int OnInit()
-{
-   if(InpSyncIntervalMs < 20 || InpSyncIntervalMs > 10000)
-   {
-      Print("[YanaMiku-Copier] Invalid InpSyncIntervalMs: ", InpSyncIntervalMs);
+  {
+   if(!ValidateInputs())
       return INIT_PARAMETERS_INCORRECT;
-   }
-   if(InpRetryIntervalMs < 50 || InpRetryIntervalMs > 10000)
-   {
-      Print("[YanaMiku-Copier] Invalid InpRetryIntervalMs: ", InpRetryIntervalMs);
-      return INIT_PARAMETERS_INCORRECT;
-   }
-   if(InpMaxRetry < 0 || InpMaxRetry > 20)
-   {
-      Print("[YanaMiku-Copier] Invalid InpMaxRetry: ", InpMaxRetry);
-      return INIT_PARAMETERS_INCORRECT;
-   }
-   if(InpLotMultiplier <= 0.0 && InpFixedLot <= 0.0)
-   {
-      Print("[YanaMiku-Copier] Either InpLotMultiplier > 0 or InpFixedLot > 0 is required");
-      return INIT_PARAMETERS_INCORRECT;
-   }
-   if(InpLotMultiplier < 0.0 || InpFixedLot < 0.0)
-   {
-      Print("[YanaMiku-Copier] Lot settings cannot be negative");
-      return INIT_PARAMETERS_INCORRECT;
-   }
-   if(InpMaxSlippagePoints < 0 || InpMaxSpreadPoints < 0)
-   {
-      Print("[YanaMiku-Copier] Slippage and Spread limits cannot be negative");
-      return INIT_PARAMETERS_INCORRECT;
-   }
-   if(InpCopyMagicNumber <= 0 || InpSourceMagicFilter < 0)
-   {
-      Print("[YanaMiku-Copier] Invalid Magic Number configuration");
-      return INIT_PARAMETERS_INCORRECT;
-   }
-
-   if(!EnsureCopierFolder())
-   {
-      Print("[YanaMiku-Copier] Failed to create FILE_COMMON\\", COPIER_FOLDER);
+   if(MQLInfoInteger(MQL_TESTER) != 0)
+     {
+      Print("[DST] INIT ERROR: not supported in Strategy Tester");
       return INIT_FAILED;
-   }
+     }
+   g_login  = AccountInfoInteger(ACCOUNT_LOGIN);
+   g_server = AccountInfoString(ACCOUNT_SERVER);
+   if(g_login <= 0)
+     {
+      Print("[DST] INIT ERROR: terminal is not logged in to an account");
+      return INIT_FAILED;
+     }
+   ENUM_ACCOUNT_MARGIN_MODE mm = (ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE);
+   g_netting = (mm != ACCOUNT_MARGIN_MODE_RETAIL_HEDGING);
+   if(AccountInfoInteger(ACCOUNT_TRADE_ALLOWED) == 0)
+      Print("[DST] WARNING: trading is not allowed on this account (investor password / disabled). Orders will be rejected.");
+   if(TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) == 0 || MQLInfoInteger(MQL_TRADE_ALLOWED) == 0)
+      Print("[DST] WARNING: Algo Trading is disabled in the terminal or for this EA. Enable it, otherwise no order can be sent.");
+   if(g_netting)
+      Print("[DST] NETTING account detected: Source positions are merged per symbol; identity cannot be preserved. Net volume is mirrored (see documentation).");
 
-   LoadMappingAndAudit();
-   RecoverCrashState();
+   g_trade.SetExpertMagicNumber((ulong)InpCopyMagicNumber);
+   g_trade.SetDeviationInPoints((ulong)InpMaxSlippagePoints);
+   g_trade.SetMarginMode();
+   g_trade.SetAsyncMode(false);
+   g_trade.LogLevel(LOG_LEVEL_ERRORS);
 
-   if(IsNettingAccount())
-   {
-      Print("[YanaMiku-Copier][WARNING] Destination account uses NETTING mode. Hedging multi-positions on identical symbols will aggregate into a single net position.");
-   }
+   g_session = (string)(long)TimeGMT();
+   bool fc = FolderCreate(YM_FOLDER_NAME, FILE_COMMON);
+   if(!fc)
+      YM_Log("FolderCreate returned false (folder may already exist) err=" + IntegerToString(GetLastError()));
 
-   RunCopierCycle();
-   EventSetMillisecondTimer(InpSyncIntervalMs);
-   LogMsg("TradeCopier initialized successfully.");
+   LoadMapping();
+   RebuildMappingFromDest();
+   RecoverAllIntents();
+   g_needBaseline = (g_mapFresh && !InpSyncExistingOnStart);
+   if(g_needBaseline)
+      Print("[DST] fresh start with InpSyncExistingOnStart=false: existing Source positions/orders will be ignored");
+   if(g_mapDirty)
+      SaveMapping();
+
+   g_startMs = GetTickCount64();
+   if(!EventSetMillisecondTimer(InpSyncIntervalMs))
+     {
+      Print("[DST] INIT ERROR: cannot start timer");
+      return INIT_FAILED;
+     }
+   Print("[DST] TradeCopier started. Account ", g_login, " @ ", g_server, " (", (g_netting ? "NETTING" : "HEDGING"), "), ack=", g_ackSeq);
+   UpdateComment(true);
    return INIT_SUCCEEDED;
-}
+  }
 
 void OnDeinit(const int reason)
-{
-   (void)reason;
+  {
    EventKillTimer();
-   SaveMappingAndAudit();
+   if(g_mapDirty)
+      SaveMapping();
+   g_state = "STOPPED";
+   WriteDestStatus();
    Comment("");
-   LogMsg("TradeCopier stopped.");
-}
-
-void OnTick()
-{
-   RunCopierCycle();
-}
+   Print("[DST] TradeCopier stopped, reason=", reason);
+  }
 
 void OnTimer()
-{
-   RunCopierCycle();
-}
+  {
+   RunCycle();
+  }
 
 void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &request, const MqlTradeResult &result)
-{
-   (void)trans;
-   (void)request;
-   (void)result;
-}
+  {
+   //--- let the next reconcile pass re-verify mapping quickly after any trade activity on Destination
+   g_lastReconMs = 0;
+  }
+
+void OnTick()
+  {
+  }
+//+------------------------------------------------------------------+

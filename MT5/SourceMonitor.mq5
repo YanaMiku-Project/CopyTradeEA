@@ -1,1106 +1,1119 @@
-#property copyright "YanaMiku Digital Solutions"
-#property link      "https://github.com/YanaMiku-BOTz"
-#property version   "1.00"
+//+------------------------------------------------------------------+
+//|                                               SourceMonitor.mq5  |
+//|            YanaMiku MT5 Local Trade Copier  -  SOURCE (READ-ONLY) |
+//+------------------------------------------------------------------+
+#property copyright   "YanaMiku"
+#property version     "1.00"
+#property description "READ-ONLY monitor for the Source account (login with INVESTOR password)."
+#property description "Publishes snapshot/events/status into FILE_COMMON\\YanaMikuCopier\\"
+#property description "This EA NEVER sends any trade request."
 
-input int  InpSyncIntervalMs      = 100;
-input int  InpHeartbeatIntervalMs = 500;
-input long InpSourceMagicFilter   = 0;
-input bool InpLogEnabled          = true;
+//--- protocol constants
+#define YM_FOLDER_NAME     "YanaMikuCopier"
+#define YM_FOLDER          "YanaMikuCopier\\"
+#define YM_PROTO_VERSION   1
 
-#define COPIER_FOLDER   "YanaMikuCopier"
-#define FILE_SNAPSHOT   "YanaMikuCopier\\snapshot.dat"
-#define FILE_EVENTS     "YanaMikuCopier\\events.dat"
-#define FILE_STATUS     "YanaMikuCopier\\status.dat"
-#define FILE_ACK        "YanaMikuCopier\\ack.dat"
-#define FILE_SRC_STATE  "YanaMikuCopier\\source_state.dat"
-#define PROTO_VERSION   "V1"
+#define YM_READ_OK         0
+#define YM_READ_MISSING    1
+#define YM_READ_EMPTY      2
+#define YM_READ_CORRUPT    3
+#define YM_READ_LOCKED     4
 
-struct SPositionInfo
-{
-   long     posId;
-   ulong    ticket;
-   string   symbol;
-   int      type;
-   double   volume;
-   double   openPrice;
-   double   sl;
-   double   tp;
-   long     magic;
-   datetime openTime;
-   string   comment;
-};
+//--- inputs
+input int  InpScanIntervalMs    = 200;    // Scan interval (ms)
+input int  InpHeartbeatMs       = 1000;   // Heartbeat / status interval (ms)
+input int  InpForceSnapshotSec  = 3;      // Re-publish snapshot at least every N seconds
+input int  InpMissingConfirmSec = 10;     // Max wait to confirm a vanished position/order (seconds)
+input int  InpMaxJournalEvents  = 20000;  // Max un-acknowledged events kept in journal
+input bool InpLogEnabled        = true;   // Print detailed log
 
-struct SOrderInfo
-{
-   ulong    ticket;
-   string   symbol;
-   int      type;
-   double   volume;
-   double   priceOpen;
-   double   priceStopLimit;
-   double   sl;
-   double   tp;
-   int      typeTime;
-   datetime expiration;
-   long     magic;
-   datetime setupTime;
-   string   comment;
-};
+//--- data structures
+struct SPos
+  {
+   ulong  ident;
+   ulong  ticket;
+   string symbol;
+   int    type;
+   double volume;
+   double priceOpen;
+   double sl;
+   double tp;
+   long   magic;
+   long   timeMsc;
+   ulong  origOrder;
+   long   missSince;
+  };
 
-struct SEventRecord
-{
-   long     eventId;
-   string   eventType;
-   long     sourceId;
-   string   symbol;
-   int      tradeType;
-   double   volume;
-   double   auxVolume;
-   double   price;
-   double   stopLimit;
-   double   sl;
-   double   tp;
-   int      typeTime;
-   datetime expiration;
-   long     magic;
-   datetime eventTime;
-   string   comment;
-};
+struct SOrd
+  {
+   ulong  ticket;
+   string symbol;
+   int    type;
+   double volume;
+   double price;
+   double stopLimit;
+   double sl;
+   double tp;
+   long   magic;
+   long   timeSetup;
+   int    expType;
+   long   expGmt;
+   long   missSince;
+  };
 
-SPositionInfo g_prevPos[];
-SOrderInfo    g_prevOrd[];
-SEventRecord  g_eventQueue[];
+struct SEvt
+  {
+   ulong  seq;
+   long   gmt;
+   string type;
+   ulong  id;
+   ulong  id2;
+   string symbol;
+   int    otype;
+   double vol;
+   double vol2;
+   double price;
+   double price2;
+   double sl;
+   double tp;
+   long   magic;
+   int    expType;
+   long   expGmt;
+  };
 
-long     g_seqId           = 0;
-long     g_lastEventId     = 0;
-long     g_lastAckEventId  = 0;
-datetime g_lastSnapshotTs  = 0;
-datetime g_lastHeartbeatTs = 0;
-string   g_commStatus      = "INITIALIZING";
-bool     g_isSyncing       = false;
+//--- globals
+SPos   g_prevPos[];
+SPos   g_curPos[];
+SOrd   g_prevOrd[];
+SOrd   g_curOrd[];
+SEvt   g_events[];
 
-void LogMsg(const string msg)
-{
+ulong  g_nextSeq        = 1;
+bool   g_havePrev       = false;
+bool   g_journalDirty   = true;
+bool   g_snapDirty      = true;
+ulong  g_snapSeq        = 0;
+long   g_snapGmt        = 0;
+long   g_login          = 0;
+string g_server         = "";
+string g_session        = "";
+ulong  g_lastEventId    = 0;
+string g_lastEventType  = "-";
+ulong  g_dropped        = 0;
+ulong  g_txCount        = 0;
+string g_lastTx         = "-";
+string g_comm           = "STARTING";
+string g_lastErr        = "";
+ulong  g_ackSeq         = 0;
+long   g_destHb         = 0;
+string g_destState      = "-";
+ulong  g_lastHbMs       = 0;
+ulong  g_lastAckMs      = 0;
+ulong  g_lastCommentMs  = 0;
+bool   g_connected      = false;
+ulong  g_scanFails      = 0;
+bool   g_inCycle        = false;
+
+//+------------------------------------------------------------------+
+//| Generic helpers                                                  |
+//+------------------------------------------------------------------+
+void YM_Log(const string msg)
+  {
    if(InpLogEnabled)
-      Print("[YanaMiku-Source] ", msg);
-}
+      Print("[SRC] ", msg);
+  }
 
-string SanitizeField(string text)
-{
-   StringReplace(text, "|", "_");
-   StringReplace(text, "\r", "");
-   StringReplace(text, "\n", "");
-   return text;
-}
+string YM_Trim(const string s)
+  {
+   string r = s;
+   StringTrimLeft(r);
+   StringTrimRight(r);
+   return r;
+  }
 
-uint ComputeChecksum(const string &lines[], int count)
-{
-   uint hash = 5381;
+string YM_Clean(const string s)
+  {
+   string r = s;
+   StringReplace(r, "|", "/");
+   StringReplace(r, "\r", " ");
+   StringReplace(r, "\n", " ");
+   return r;
+  }
+
+string YM_D(const double v)
+  {
+   return DoubleToString(v, 8);
+  }
+
+ulong YM_PU(const string s)
+  {
+   return (ulong)StringToInteger(s);
+  }
+
+double YM_PD(const string s)
+  {
+   return StringToDouble(s);
+  }
+
+ulong YM_MaxU(const ulong a, const ulong b)
+  {
+   return (a > b) ? a : b;
+  }
+
+string YM_ReadText(const int rc)
+  {
+   switch(rc)
+     {
+      case YM_READ_OK:      return "OK";
+      case YM_READ_MISSING: return "file missing";
+      case YM_READ_EMPTY:   return "file empty";
+      case YM_READ_CORRUPT: return "file corrupt/incomplete";
+      case YM_READ_LOCKED:  return "file locked";
+     }
+   return "unknown";
+  }
+
+//--- Adler-32 style running checksum (line separator included)
+void YM_HashAdd(uint &a, uint &b, const string s)
+  {
+   int n = StringLen(s);
+   for(int i = 0; i < n; i++)
+     {
+      a = (a + (uint)StringGetCharacter(s, i)) % 65521;
+      b = (b + a) % 65521;
+     }
+   a = (a + 10) % 65521;
+   b = (b + a) % 65521;
+  }
+
+//--- atomic write: temp file -> FileMove(FILE_REWRITE)
+bool YM_WriteFileAtomic(const string name, string &lines[], const int count)
+  {
+   string tmp = YM_FOLDER + name + ".tmp";
+   string dst = YM_FOLDER + name;
+   int h = FileOpen(tmp, FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_COMMON);
+   if(h == INVALID_HANDLE)
+     {
+      g_lastErr = "cannot open temp file " + tmp + " err=" + IntegerToString(GetLastError());
+      return false;
+     }
+   uint a = 1, b = 0;
    for(int i = 0; i < count; i++)
-   {
-      int len = StringLen(lines[i]);
-      for(int j = 0; j < len; j++)
-      {
-         ushort ch = StringGetCharacter(lines[i], j);
-         hash = ((hash << 5) + hash) + (uint)ch;
-      }
-   }
-   return hash;
-}
+     {
+      YM_HashAdd(a, b, lines[i]);
+      FileWriteString(h, lines[i] + "\r\n");
+     }
+   uint chk = (b << 16) | a;
+   FileWriteString(h, "END|" + IntegerToString(count) + "|" + (string)chk + "\r\n");
+   FileFlush(h);
+   FileClose(h);
+   for(int t = 0; t < 5; t++)
+     {
+      if(FileMove(tmp, FILE_COMMON, dst, FILE_REWRITE | FILE_COMMON))
+         return true;
+      Sleep(10);
+     }
+   g_lastErr = "FileMove failed for " + dst + " err=" + IntegerToString(GetLastError());
+   return false;
+  }
 
-bool EnsureCopierFolder()
-{
-   if(FileIsExist(COPIER_FOLDER, FILE_COMMON))
-      return true;
-   return FolderCreate(COPIER_FOLDER, FILE_COMMON);
-}
-
-bool AtomicWriteLines(const string targetFile, const string &payloadLines[], int payloadCount, const string headerTag)
-{
-   if(!EnsureCopierFolder())
-      return false;
-
-   string tmpFile = targetFile + ".tmp";
-   int handle = INVALID_HANDLE;
-
-   for(int attempt = 0; attempt < 10; attempt++)
-   {
-      handle = FileOpen(tmpFile, FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_COMMON);
-      if(handle != INVALID_HANDLE)
+//--- read + validate (END line, count, checksum). Body lines only are returned.
+int YM_ReadFileLines(const string name, string &lines[])
+  {
+   ArrayResize(lines, 0);
+   string path = YM_FOLDER + name;
+   if(!FileIsExist(path, FILE_COMMON))
+      return YM_READ_MISSING;
+   int h = INVALID_HANDLE;
+   for(int t = 0; t < 4; t++)
+     {
+      h = FileOpen(path, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_COMMON);
+      if(h != INVALID_HANDLE)
          break;
       Sleep(5);
-   }
-
-   if(handle == INVALID_HANDLE)
-      return false;
-
-   uint checksum = ComputeChecksum(payloadLines, payloadCount);
-   string header = StringFormat("HEADER|%s|%s|%d|%u", PROTO_VERSION, headerTag, payloadCount, checksum);
-   string footer = StringFormat("FOOTER|%s|%d|%u", PROTO_VERSION, payloadCount, checksum);
-
-   FileWriteString(handle, header + "\r\n");
-   for(int i = 0; i < payloadCount; i++)
-      FileWriteString(handle, payloadLines[i] + "\r\n");
-   FileWriteString(handle, footer + "\r\n");
-
-   FileFlush(handle);
-   FileClose(handle);
-
-   bool moved = false;
-   for(int attempt = 0; attempt < 20; attempt++)
-   {
-      if(FileMove(tmpFile, FILE_COMMON, targetFile, FILE_COMMON | FILE_REWRITE))
-      {
-         moved = true;
-         break;
-      }
-      Sleep(5);
-   }
-
-   if(!moved)
-   {
-      FileDelete(tmpFile, FILE_COMMON);
-      return false;
-   }
-
-   return true;
-}
-
-bool ReadValidatedLines(const string targetFile, string &payloadLines[], int &payloadCount)
-{
-   payloadCount = 0;
-   ArrayResize(payloadLines, 0);
-
-   if(!FileIsExist(targetFile, FILE_COMMON))
-      return false;
-
-   int handle = INVALID_HANDLE;
-   for(int attempt = 0; attempt < 10; attempt++)
-   {
-      handle = FileOpen(targetFile, FILE_READ | FILE_TXT | FILE_ANSI | FILE_COMMON | FILE_SHARE_READ);
-      if(handle != INVALID_HANDLE)
-         break;
-      Sleep(5);
-   }
-
-   if(handle == INVALID_HANDLE)
-      return false;
-
-   if(FileSize(handle) == 0)
-   {
-      FileClose(handle);
-      return false;
-   }
-
-   string rawLines[];
-   int rawCount = 0;
-
-   while(!FileIsEnding(handle))
-   {
-      string line = FileReadString(handle);
-      StringTrimRight(line);
-      if(StringLen(line) == 0)
+     }
+   if(h == INVALID_HANDLE)
+      return YM_READ_LOCKED;
+   int cnt = 0;
+   string endLine = "";
+   uint a = 1, b = 0;
+   bool any = false;
+   while(!FileIsEnding(h))
+     {
+      string s = YM_Trim(FileReadString(h));
+      if(StringLen(s) == 0)
          continue;
-      ArrayResize(rawLines, rawCount + 1);
-      rawLines[rawCount] = line;
-      rawCount++;
-   }
-   FileClose(handle);
+      any = true;
+      if(StringSubstr(s, 0, 4) == "END|")
+        {
+         endLine = s;
+         break;
+        }
+      YM_HashAdd(a, b, s);
+      ArrayResize(lines, cnt + 1, 256);
+      lines[cnt] = s;
+      cnt++;
+     }
+   FileClose(h);
+   if(!any)
+      return YM_READ_EMPTY;
+   if(endLine == "")
+     {
+      ArrayResize(lines, 0);
+      return YM_READ_CORRUPT;
+     }
+   string e[];
+   if(StringSplit(endLine, '|', e) < 3)
+     {
+      ArrayResize(lines, 0);
+      return YM_READ_CORRUPT;
+     }
+   uint chk = (b << 16) | a;
+   if((int)StringToInteger(e[1]) != cnt || e[2] != (string)chk)
+     {
+      ArrayResize(lines, 0);
+      return YM_READ_CORRUPT;
+     }
+   if(cnt == 0)
+      return YM_READ_EMPTY;
+   return YM_READ_OK;
+  }
 
-   if(rawCount < 2)
+//--- header: YMC|version|TYPE|...   returns 0 ok, -1 corrupt, -2 version mismatch, -3 wrong type
+int YM_ParseHeader(const string line, const string type, string &parts[])
+  {
+   int n = StringSplit(line, '|', parts);
+   if(n < 4 || parts[0] != "YMC")
+      return -1;
+   if((int)StringToInteger(parts[1]) != YM_PROTO_VERSION)
+      return -2;
+   if(parts[2] != type)
+      return -3;
+   return 0;
+  }
+
+//--- server time offset (seconds), rounded to 15 minutes
+long YM_ServerOffsetSec()
+  {
+   double off = (double)((long)TimeTradeServer() - (long)TimeGMT());
+   return (long)(MathRound(off / 900.0) * 900.0);
+  }
+
+//--- position fully closed according to history? (volume accounting)
+bool YM_PositionClosedInHistory(const ulong ident)
+  {
+   if(!HistorySelectByPosition((long)ident))
       return false;
-
-   string hCols[];
-   int hCount = StringSplit(rawLines[0], '|', hCols);
-   if(hCount < 5 || hCols[0] != "HEADER" || hCols[1] != PROTO_VERSION)
-      return false;
-
-   int expectedCount = (int)StringToInteger(hCols[3]);
-   uint expectedHash = (uint)StringToInteger(hCols[4]);
-
-   string fCols[];
-   int fCount = StringSplit(rawLines[rawCount - 1], '|', fCols);
-   if(fCount < 4 || fCols[0] != "FOOTER" || fCols[1] != PROTO_VERSION)
-      return false;
-
-   int footerCount = (int)StringToInteger(fCols[2]);
-   uint footerHash = (uint)StringToInteger(fCols[3]);
-
-   if(expectedCount != footerCount || expectedHash != footerHash)
-      return false;
-
-   if(rawCount - 2 != expectedCount)
-      return false;
-
-   ArrayResize(payloadLines, expectedCount);
-   for(int i = 0; i < expectedCount; i++)
-      payloadLines[i] = rawLines[i + 1];
-
-   uint actualHash = ComputeChecksum(payloadLines, expectedCount);
-   if(actualHash != expectedHash)
-   {
-      ArrayResize(payloadLines, 0);
-      return false;
-   }
-
-   payloadCount = expectedCount;
-   return true;
-}
-
-bool PassMagicFilter(long magic)
-{
-   if(InpSourceMagicFilter == 0)
+   int total = HistoryDealsTotal();
+   double inV = 0.0, outV = 0.0;
+   bool inout = false;
+   for(int i = 0; i < total; i++)
+     {
+      ulong dt = HistoryDealGetTicket(i);
+      if(dt == 0)
+         continue;
+      ENUM_DEAL_ENTRY en = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(dt, DEAL_ENTRY);
+      double v = HistoryDealGetDouble(dt, DEAL_VOLUME);
+      if(en == DEAL_ENTRY_IN)
+         inV += v;
+      else
+         if(en == DEAL_ENTRY_OUT || en == DEAL_ENTRY_OUT_BY)
+            outV += v;
+         else
+            if(en == DEAL_ENTRY_INOUT)
+               inout = true;
+     }
+   if(inout)
       return true;
-   return (magic == InpSourceMagicFilter);
-}
+   return (inV > 0.0 && outV >= inV - 0.0000001);
+  }
 
-int FindPosIndex(const SPositionInfo &arr[], long posId)
-{
-   int total = ArraySize(arr);
+//--- order ticket that opened a position (first IN deal)
+ulong YM_FindOriginOrder(const ulong ident)
+  {
+   if(!HistorySelectByPosition((long)ident))
+      return ident;
+   int total = HistoryDealsTotal();
    for(int i = 0; i < total; i++)
-   {
-      if(arr[i].posId == posId)
+     {
+      ulong dt = HistoryDealGetTicket(i);
+      if(dt == 0)
+         continue;
+      if((ENUM_DEAL_ENTRY)HistoryDealGetInteger(dt, DEAL_ENTRY) == DEAL_ENTRY_IN)
+        {
+         ulong o = (ulong)HistoryDealGetInteger(dt, DEAL_ORDER);
+         if(o > 0)
+            return o;
+        }
+     }
+   return ident;
+  }
+
+//+------------------------------------------------------------------+
+//| Array helpers                                                    |
+//+------------------------------------------------------------------+
+int FindPos(SPos &arr[], const ulong ident)
+  {
+   int n = ArraySize(arr);
+   for(int i = 0; i < n; i++)
+      if(arr[i].ident == ident)
          return i;
-   }
    return -1;
-}
+  }
 
-int FindOrdIndex(const SOrderInfo &arr[], ulong ticket)
-{
-   int total = ArraySize(arr);
-   for(int i = 0; i < total; i++)
-   {
+int FindOrd(SOrd &arr[], const ulong ticket)
+  {
+   int n = ArraySize(arr);
+   for(int i = 0; i < n; i++)
       if(arr[i].ticket == ticket)
          return i;
-   }
    return -1;
-}
+  }
 
-void CollectLivePositions(SPositionInfo &outPos[])
-{
-   ArrayResize(outPos, 0);
-   int total = PositionsTotal();
-   int count = 0;
+void AppendPos(SPos &arr[], const SPos &p)
+  {
+   int n = ArraySize(arr);
+   ArrayResize(arr, n + 1);
+   arr[n] = p;
+  }
 
-   for(int i = 0; i < total; i++)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0)
-         continue;
-      if(!PositionSelectByTicket(ticket))
-         continue;
+void AppendOrd(SOrd &arr[], const SOrd &o)
+  {
+   int n = ArraySize(arr);
+   ArrayResize(arr, n + 1);
+   arr[n] = o;
+  }
 
-      long magic = PositionGetInteger(POSITION_MAGIC);
-      if(!PassMagicFilter(magic))
-         continue;
+void CopyPosArray(SPos &src[], SPos &dst[])
+  {
+   int n = ArraySize(src);
+   ArrayResize(dst, n);
+   for(int i = 0; i < n; i++)
+      dst[i] = src[i];
+  }
 
-      ArrayResize(outPos, count + 1);
-      outPos[count].posId     = PositionGetInteger(POSITION_IDENTIFIER);
-      outPos[count].ticket    = ticket;
-      outPos[count].symbol    = PositionGetString(POSITION_SYMBOL);
-      outPos[count].type      = (int)PositionGetInteger(POSITION_TYPE);
-      outPos[count].volume    = PositionGetDouble(POSITION_VOLUME);
-      outPos[count].openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
-      outPos[count].sl        = PositionGetDouble(POSITION_SL);
-      outPos[count].tp        = PositionGetDouble(POSITION_TP);
-      outPos[count].magic     = magic;
-      outPos[count].openTime  = (datetime)PositionGetInteger(POSITION_TIME);
-      outPos[count].comment   = SanitizeField(PositionGetString(POSITION_COMMENT));
-      count++;
-   }
-}
+void CopyOrdArray(SOrd &src[], SOrd &dst[])
+  {
+   int n = ArraySize(src);
+   ArrayResize(dst, n);
+   for(int i = 0; i < n; i++)
+      dst[i] = src[i];
+  }
 
-void CollectLiveOrders(SOrderInfo &outOrd[])
-{
-   ArrayResize(outOrd, 0);
-   int total = OrdersTotal();
-   int count = 0;
+//+------------------------------------------------------------------+
+//| Event journal                                                    |
+//+------------------------------------------------------------------+
+string EvtLine(const SEvt &e)
+  {
+   return "V|" + (string)e.seq + "|" + (string)e.gmt + "|" + e.type + "|" + (string)e.id + "|" + (string)e.id2 + "|" +
+          YM_Clean(e.symbol) + "|" + IntegerToString(e.otype) + "|" + YM_D(e.vol) + "|" + YM_D(e.vol2) + "|" +
+          YM_D(e.price) + "|" + YM_D(e.price2) + "|" + YM_D(e.sl) + "|" + YM_D(e.tp) + "|" + (string)e.magic + "|" +
+          IntegerToString(e.expType) + "|" + (string)e.expGmt;
+  }
 
-   for(int i = 0; i < total; i++)
-   {
-      ulong ticket = OrderGetTicket(i);
-      if(ticket == 0)
-         continue;
-      if(!OrderSelect(ticket))
-         continue;
+bool ParseEvtRow(string &p[], SEvt &e)
+  {
+   if(ArraySize(p) < 17 || p[0] != "V")
+      return false;
+   e.seq     = YM_PU(p[1]);
+   e.gmt     = StringToInteger(p[2]);
+   e.type    = p[3];
+   e.id      = YM_PU(p[4]);
+   e.id2     = YM_PU(p[5]);
+   e.symbol  = p[6];
+   e.otype   = (int)StringToInteger(p[7]);
+   e.vol     = YM_PD(p[8]);
+   e.vol2    = YM_PD(p[9]);
+   e.price   = YM_PD(p[10]);
+   e.price2  = YM_PD(p[11]);
+   e.sl      = YM_PD(p[12]);
+   e.tp      = YM_PD(p[13]);
+   e.magic   = StringToInteger(p[14]);
+   e.expType = (int)StringToInteger(p[15]);
+   e.expGmt  = StringToInteger(p[16]);
+   return (e.seq > 0);
+  }
 
-      long magic = OrderGetInteger(ORDER_MAGIC);
-      if(!PassMagicFilter(magic))
-         continue;
+void AddEvent(const string type, const ulong id, const ulong id2, const string symbol, const int otype,
+              const double vol, const double vol2, const double price, const double price2,
+              const double sl, const double tp, const long magic, const int expType, const long expGmt)
+  {
+   SEvt e;
+   e.seq     = g_nextSeq;
+   g_nextSeq++;
+   e.gmt     = (long)TimeGMT();
+   e.type    = type;
+   e.id      = id;
+   e.id2     = id2;
+   e.symbol  = symbol;
+   e.otype   = otype;
+   e.vol     = vol;
+   e.vol2    = vol2;
+   e.price   = price;
+   e.price2  = price2;
+   e.sl      = sl;
+   e.tp      = tp;
+   e.magic   = magic;
+   e.expType = expType;
+   e.expGmt  = expGmt;
 
-      ArrayResize(outOrd, count + 1);
-      outOrd[count].ticket         = ticket;
-      outOrd[count].symbol         = OrderGetString(ORDER_SYMBOL);
-      outOrd[count].type           = (int)OrderGetInteger(ORDER_TYPE);
-      outOrd[count].volume         = OrderGetDouble(ORDER_VOLUME_CURRENT);
-      outOrd[count].priceOpen      = OrderGetDouble(ORDER_PRICE_OPEN);
-      outOrd[count].priceStopLimit = OrderGetDouble(ORDER_PRICE_STOPLIMIT);
-      outOrd[count].sl             = OrderGetDouble(ORDER_SL);
-      outOrd[count].tp             = OrderGetDouble(ORDER_TP);
-      outOrd[count].typeTime       = (int)OrderGetInteger(ORDER_TYPE_TIME);
-      outOrd[count].expiration     = (datetime)OrderGetInteger(ORDER_TIME_EXPIRATION);
-      outOrd[count].magic          = magic;
-      outOrd[count].setupTime      = (datetime)OrderGetInteger(ORDER_TIME_SETUP);
-      outOrd[count].comment        = SanitizeField(OrderGetString(ORDER_COMMENT));
-      count++;
-   }
-}
+   int n = ArraySize(g_events);
+   if(n >= InpMaxJournalEvents)
+     {
+      for(int i = 1; i < n; i++)
+         g_events[i - 1] = g_events[i];
+      n--;
+      ArrayResize(g_events, n);
+      g_dropped++;
+      Print("[SRC] WARNING: journal full (", InpMaxJournalEvents, "), oldest unacknowledged event dropped. Destination will repair via snapshot reconciliation.");
+     }
+   ArrayResize(g_events, n + 1);
+   g_events[n] = e;
+   g_journalDirty = true;
+   g_snapDirty = true;
+   g_lastEventId = e.seq;
+   g_lastEventType = type;
+   YM_Log("EVENT #" + (string)e.seq + " " + type + " id=" + (string)id + " " + symbol + " vol=" + DoubleToString(vol, 2));
+  }
 
-void EnqueueEvent(const string evType, long sourceId, const string symbol, int tradeType,
-                  double vol, double auxVol, double price, double stopLimit,
-                  double sl, double tp, int typeTime, datetime expiration,
-                  long magic, const string comment)
-{
-   g_lastEventId++;
-   int idx = ArraySize(g_eventQueue);
-   ArrayResize(g_eventQueue, idx + 1);
+void EmitPos(const string type, const SPos &p, const double vol2)
+  {
+   AddEvent(type, p.ident, p.origOrder, p.symbol, p.type, p.volume, vol2, p.priceOpen, 0.0, p.sl, p.tp, p.magic, 0, 0);
+  }
 
-   g_eventQueue[idx].eventId    = g_lastEventId;
-   g_eventQueue[idx].eventType  = evType;
-   g_eventQueue[idx].sourceId   = sourceId;
-   g_eventQueue[idx].symbol     = symbol;
-   g_eventQueue[idx].tradeType  = tradeType;
-   g_eventQueue[idx].volume     = vol;
-   g_eventQueue[idx].auxVolume  = auxVol;
-   g_eventQueue[idx].price      = price;
-   g_eventQueue[idx].stopLimit  = stopLimit;
-   g_eventQueue[idx].sl         = sl;
-   g_eventQueue[idx].tp         = tp;
-   g_eventQueue[idx].typeTime   = typeTime;
-   g_eventQueue[idx].expiration = expiration;
-   g_eventQueue[idx].magic      = magic;
-   g_eventQueue[idx].eventTime  = TimeLocal();
-   g_eventQueue[idx].comment    = SanitizeField(comment);
+void EmitOrd(const string type, const SOrd &o, const ulong id2)
+  {
+   AddEvent(type, o.ticket, id2, o.symbol, o.type, o.volume, 0.0, o.price, o.stopLimit, o.sl, o.tp, o.magic, o.expType, o.expGmt);
+  }
 
-   LogMsg(StringFormat("Event #%I64d [%s] SrcID=%I64d Sym=%s Vol=%.2f",
-          g_lastEventId, evType, sourceId, symbol, vol));
-}
+//+------------------------------------------------------------------+
+//| Terminal scan                                                    |
+//+------------------------------------------------------------------+
+bool ScanTerminal()
+  {
+   ArrayResize(g_curPos, 0);
+   ArrayResize(g_curOrd, 0);
 
-bool SaveEventQueue()
-{
-   int total = ArraySize(g_eventQueue);
-   string lines[];
-   ArrayResize(lines, total);
-
-   for(int i = 0; i < total; i++)
-   {
-      lines[i] = StringFormat("EVT|%I64d|%s|%I64d|%s|%d|%.8f|%.8f|%.8f|%.8f|%.8f|%.8f|%d|%I64d|%I64d|%I64d|%s",
-         g_eventQueue[i].eventId,
-         g_eventQueue[i].eventType,
-         g_eventQueue[i].sourceId,
-         g_eventQueue[i].symbol,
-         g_eventQueue[i].tradeType,
-         g_eventQueue[i].volume,
-         g_eventQueue[i].auxVolume,
-         g_eventQueue[i].price,
-         g_eventQueue[i].stopLimit,
-         g_eventQueue[i].sl,
-         g_eventQueue[i].tp,
-         g_eventQueue[i].typeTime,
-         (long)g_eventQueue[i].expiration,
-         g_eventQueue[i].magic,
-         (long)g_eventQueue[i].eventTime,
-         g_eventQueue[i].comment);
-   }
-
-   return AtomicWriteLines(FILE_EVENTS, lines, total, "EVENTS");
-}
-
-void LoadEventQueue()
-{
-   ArrayResize(g_eventQueue, 0);
-   string lines[];
-   int count = 0;
-   if(!ReadValidatedLines(FILE_EVENTS, lines, count))
-      return;
-
-   for(int i = 0; i < count; i++)
-   {
-      string cols[];
-      int c = StringSplit(lines[i], '|', cols);
-      if(c < 17 || cols[0] != "EVT")
-         continue;
-
-      int idx = ArraySize(g_eventQueue);
-      ArrayResize(g_eventQueue, idx + 1);
-      g_eventQueue[idx].eventId    = StringToInteger(cols[1]);
-      g_eventQueue[idx].eventType  = cols[2];
-      g_eventQueue[idx].sourceId   = StringToInteger(cols[3]);
-      g_eventQueue[idx].symbol     = cols[4];
-      g_eventQueue[idx].tradeType  = (int)StringToInteger(cols[5]);
-      g_eventQueue[idx].volume     = StringToDouble(cols[6]);
-      g_eventQueue[idx].auxVolume  = StringToDouble(cols[7]);
-      g_eventQueue[idx].price      = StringToDouble(cols[8]);
-      g_eventQueue[idx].stopLimit  = StringToDouble(cols[9]);
-      g_eventQueue[idx].sl         = StringToDouble(cols[10]);
-      g_eventQueue[idx].tp         = StringToDouble(cols[11]);
-      g_eventQueue[idx].typeTime   = (int)StringToInteger(cols[12]);
-      g_eventQueue[idx].expiration = (datetime)StringToInteger(cols[13]);
-      g_eventQueue[idx].magic      = StringToInteger(cols[14]);
-      g_eventQueue[idx].eventTime  = (datetime)StringToInteger(cols[15]);
-      g_eventQueue[idx].comment    = cols[16];
-
-      if(g_eventQueue[idx].eventId > g_lastEventId)
-         g_lastEventId = g_eventQueue[idx].eventId;
-   }
-}
-
-void ReadAckAndPruneEvents()
-{
-   string lines[];
-   int count = 0;
-   if(!ReadValidatedLines(FILE_ACK, lines, count))
-      return;
-
-   for(int i = 0; i < count; i++)
-   {
-      string cols[];
-      int c = StringSplit(lines[i], '|', cols);
-      if(c >= 3 && cols[0] == "ACK")
-      {
-         long ackId = StringToInteger(cols[1]);
-         if(ackId > g_lastAckEventId)
-            g_lastAckEventId = ackId;
-      }
-   }
-
-   if(g_lastAckEventId <= 0)
-      return;
-
-   int total = ArraySize(g_eventQueue);
-   if(total == 0)
-      return;
-
-   SEventRecord kept[];
-   int keptCount = 0;
-   bool pruned = false;
-
-   for(int i = 0; i < total; i++)
-   {
-      if(g_eventQueue[i].eventId <= g_lastAckEventId)
-      {
-         pruned = true;
-         continue;
-      }
-      ArrayResize(kept, keptCount + 1);
-      kept[keptCount] = g_eventQueue[i];
-      keptCount++;
-   }
-
-   if(pruned)
-   {
-      ArrayResize(g_eventQueue, keptCount);
-      for(int i = 0; i < keptCount; i++)
-         g_eventQueue[i] = kept[i];
-      SaveEventQueue();
-   }
-}
-
-bool SaveSourceState()
-{
-   int posCount = ArraySize(g_prevPos);
-   int ordCount = ArraySize(g_prevOrd);
-   int totalLines = 1 + posCount + ordCount;
-   string lines[];
-   ArrayResize(lines, totalLines);
-
-   lines[0] = StringFormat("META|%I64d|%I64d|%I64d|%I64d",
-      AccountInfoInteger(ACCOUNT_LOGIN),
-      g_seqId,
-      g_lastEventId,
-      g_lastAckEventId);
-
-   int idx = 1;
-   for(int i = 0; i < posCount; i++)
-   {
-      lines[idx] = StringFormat("POS|%I64d|%I64u|%s|%d|%.8f|%.8f|%.8f|%.8f|%I64d|%I64d|%s",
-         g_prevPos[i].posId,
-         g_prevPos[i].ticket,
-         g_prevPos[i].symbol,
-         g_prevPos[i].type,
-         g_prevPos[i].volume,
-         g_prevPos[i].openPrice,
-         g_prevPos[i].sl,
-         g_prevPos[i].tp,
-         g_prevPos[i].magic,
-         (long)g_prevPos[i].openTime,
-         g_prevPos[i].comment);
-      idx++;
-   }
-
-   for(int i = 0; i < ordCount; i++)
-   {
-      lines[idx] = StringFormat("ORD|%I64u|%s|%d|%.8f|%.8f|%.8f|%.8f|%.8f|%d|%I64d|%I64d|%I64d|%s",
-         g_prevOrd[i].ticket,
-         g_prevOrd[i].symbol,
-         g_prevOrd[i].type,
-         g_prevOrd[i].volume,
-         g_prevOrd[i].priceOpen,
-         g_prevOrd[i].priceStopLimit,
-         g_prevOrd[i].sl,
-         g_prevOrd[i].tp,
-         g_prevOrd[i].typeTime,
-         (long)g_prevOrd[i].expiration,
-         g_prevOrd[i].magic,
-         (long)g_prevOrd[i].setupTime,
-         g_prevOrd[i].comment);
-      idx++;
-   }
-
-   return AtomicWriteLines(FILE_SRC_STATE, lines, totalLines, "SRC_STATE");
-}
-
-bool LoadSourceState()
-{
-   ArrayResize(g_prevPos, 0);
-   ArrayResize(g_prevOrd, 0);
-
-   string lines[];
-   int count = 0;
-   if(!ReadValidatedLines(FILE_SRC_STATE, lines, count))
+   int np = PositionsTotal();
+   for(int i = 0; i < np; i++)
+     {
+      ulong tk = PositionGetTicket(i);
+      if(tk == 0)
+         return false;
+      SPos p;
+      p.ticket    = tk;
+      p.ident     = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+      p.symbol    = PositionGetString(POSITION_SYMBOL);
+      p.type      = (int)PositionGetInteger(POSITION_TYPE);
+      p.volume    = PositionGetDouble(POSITION_VOLUME);
+      p.priceOpen = PositionGetDouble(POSITION_PRICE_OPEN);
+      p.sl        = PositionGetDouble(POSITION_SL);
+      p.tp        = PositionGetDouble(POSITION_TP);
+      p.magic     = PositionGetInteger(POSITION_MAGIC);
+      p.timeMsc   = PositionGetInteger(POSITION_TIME_MSC);
+      p.origOrder = 0;
+      p.missSince = 0;
+      AppendPos(g_curPos, p);
+     }
+   if(PositionsTotal() != np)
       return false;
 
-   long savedLogin = 0;
-   int posCount = 0;
-   int ordCount = 0;
-
-   for(int i = 0; i < count; i++)
-   {
-      string cols[];
-      int c = StringSplit(lines[i], '|', cols);
-      if(c < 2)
+   int no = OrdersTotal();
+   for(int i = 0; i < no; i++)
+     {
+      ulong ot = OrderGetTicket(i);
+      if(ot == 0)
+         return false;
+      int otype = (int)OrderGetInteger(ORDER_TYPE);
+      if(otype < (int)ORDER_TYPE_BUY_LIMIT || otype > (int)ORDER_TYPE_SELL_STOP_LIMIT)
          continue;
-
-      if(cols[0] == "META" && c >= 5)
-      {
-         savedLogin       = StringToInteger(cols[1]);
-         g_seqId          = StringToInteger(cols[2]);
-         long evId        = StringToInteger(cols[3]);
-         long ackId       = StringToInteger(cols[4]);
-         if(evId > g_lastEventId)
-            g_lastEventId = evId;
-         if(ackId > g_lastAckEventId)
-            g_lastAckEventId = ackId;
-      }
-      else if(cols[0] == "POS" && c >= 12)
-      {
-         ArrayResize(g_prevPos, posCount + 1);
-         g_prevPos[posCount].posId     = StringToInteger(cols[1]);
-         g_prevPos[posCount].ticket    = (ulong)StringToInteger(cols[2]);
-         g_prevPos[posCount].symbol    = cols[3];
-         g_prevPos[posCount].type      = (int)StringToInteger(cols[4]);
-         g_prevPos[posCount].volume    = StringToDouble(cols[5]);
-         g_prevPos[posCount].openPrice = StringToDouble(cols[6]);
-         g_prevPos[posCount].sl        = StringToDouble(cols[7]);
-         g_prevPos[posCount].tp        = StringToDouble(cols[8]);
-         g_prevPos[posCount].magic     = StringToInteger(cols[9]);
-         g_prevPos[posCount].openTime  = (datetime)StringToInteger(cols[10]);
-         g_prevPos[posCount].comment   = cols[11];
-         posCount++;
-      }
-      else if(cols[0] == "ORD" && c >= 14)
-      {
-         ArrayResize(g_prevOrd, ordCount + 1);
-         g_prevOrd[ordCount].ticket         = (ulong)StringToInteger(cols[1]);
-         g_prevOrd[ordCount].symbol         = cols[2];
-         g_prevOrd[ordCount].type           = (int)StringToInteger(cols[3]);
-         g_prevOrd[ordCount].volume         = StringToDouble(cols[4]);
-         g_prevOrd[ordCount].priceOpen      = StringToDouble(cols[5]);
-         g_prevOrd[ordCount].priceStopLimit = StringToDouble(cols[6]);
-         g_prevOrd[ordCount].sl             = StringToDouble(cols[7]);
-         g_prevOrd[ordCount].tp             = StringToDouble(cols[8]);
-         g_prevOrd[ordCount].typeTime       = (int)StringToInteger(cols[9]);
-         g_prevOrd[ordCount].expiration     = (datetime)StringToInteger(cols[10]);
-         g_prevOrd[ordCount].magic          = StringToInteger(cols[11]);
-         g_prevOrd[ordCount].setupTime      = (datetime)StringToInteger(cols[12]);
-         g_prevOrd[ordCount].comment        = cols[13];
-         ordCount++;
-      }
-   }
-
-   if(savedLogin != 0 && savedLogin != AccountInfoInteger(ACCOUNT_LOGIN))
-   {
-      ArrayResize(g_prevPos, 0);
-      ArrayResize(g_prevOrd, 0);
+      SOrd o;
+      o.ticket    = ot;
+      o.symbol    = OrderGetString(ORDER_SYMBOL);
+      o.type      = otype;
+      o.volume    = OrderGetDouble(ORDER_VOLUME_CURRENT);
+      o.price     = OrderGetDouble(ORDER_PRICE_OPEN);
+      o.stopLimit = OrderGetDouble(ORDER_PRICE_STOPLIMIT);
+      o.sl        = OrderGetDouble(ORDER_SL);
+      o.tp        = OrderGetDouble(ORDER_TP);
+      o.magic     = OrderGetInteger(ORDER_MAGIC);
+      o.timeSetup = OrderGetInteger(ORDER_TIME_SETUP);
+      o.expType   = (int)OrderGetInteger(ORDER_TYPE_TIME);
+      long ex     = OrderGetInteger(ORDER_TIME_EXPIRATION);
+      if(ex > 0)
+         ex -= YM_ServerOffsetSec();
+      o.expGmt    = ex;
+      o.missSince = 0;
+      AppendOrd(g_curOrd, o);
+     }
+   if(OrdersTotal() != no)
       return false;
-   }
 
+   //--- origin order for each position (copy from previous state or look up in history)
+   int n = ArraySize(g_curPos);
+   for(int i = 0; i < n; i++)
+     {
+      int j = FindPos(g_prevPos, g_curPos[i].ident);
+      if(j >= 0 && g_prevPos[j].origOrder > 0)
+         g_curPos[i].origOrder = g_prevPos[j].origOrder;
+      else
+         g_curPos[i].origOrder = YM_FindOriginOrder(g_curPos[i].ident);
+     }
    return true;
-}
+  }
 
-bool PublishSnapshot(const SPositionInfo &currPos[], const SOrderInfo &currOrd[])
-{
-   g_seqId++;
-   int posCount = ArraySize(currPos);
-   int ordCount = ArraySize(currOrd);
-   int totalLines = 1 + posCount + ordCount;
-   string lines[];
-   ArrayResize(lines, totalLines);
-
-   long login = AccountInfoInteger(ACCOUNT_LOGIN);
-   long marginMode = AccountInfoInteger(ACCOUNT_MARGIN_MODE);
-   datetime nowLocal = TimeLocal();
-
-   lines[0] = StringFormat("SNAP|%I64d|%I64d|%I64d|%I64d|%d|%d|%I64d",
-      g_seqId,
-      (long)nowLocal,
-      login,
-      marginMode,
-      posCount,
-      ordCount,
-      g_lastEventId);
-
-   int idx = 1;
-   for(int i = 0; i < posCount; i++)
-   {
-      lines[idx] = StringFormat("POS|%I64d|%I64u|%s|%d|%.8f|%.8f|%.8f|%.8f|%I64d|%I64d|%s",
-         currPos[i].posId,
-         currPos[i].ticket,
-         currPos[i].symbol,
-         currPos[i].type,
-         currPos[i].volume,
-         currPos[i].openPrice,
-         currPos[i].sl,
-         currPos[i].tp,
-         currPos[i].magic,
-         (long)currPos[i].openTime,
-         currPos[i].comment);
-      idx++;
-   }
-
-   for(int i = 0; i < ordCount; i++)
-   {
-      lines[idx] = StringFormat("ORD|%I64u|%s|%d|%.8f|%.8f|%.8f|%.8f|%.8f|%d|%I64d|%I64d|%I64d|%s",
-         currOrd[i].ticket,
-         currOrd[i].symbol,
-         currOrd[i].type,
-         currOrd[i].volume,
-         currOrd[i].priceOpen,
-         currOrd[i].priceStopLimit,
-         currOrd[i].sl,
-         currOrd[i].tp,
-         currOrd[i].typeTime,
-         (long)currOrd[i].expiration,
-         currOrd[i].magic,
-         (long)currOrd[i].setupTime,
-         currOrd[i].comment);
-      idx++;
-   }
-
-   if(AtomicWriteLines(FILE_SNAPSHOT, lines, totalLines, "SNAPSHOT"))
-   {
-      g_lastSnapshotTs = nowLocal;
-      return true;
-   }
-   return false;
-}
-
-bool PublishStatus(int posCount, int ordCount)
-{
-   datetime nowLocal = TimeLocal();
-   datetime nowServer = TimeCurrent();
-   long connected = TerminalInfoInteger(TERMINAL_CONNECTED);
-   long login = AccountInfoInteger(ACCOUNT_LOGIN);
-   long marginMode = AccountInfoInteger(ACCOUNT_MARGIN_MODE);
-
-   string lines[];
-   ArrayResize(lines, 1);
-   lines[0] = StringFormat("STATUS|%I64d|%I64d|%I64d|%I64d|%I64d|%d|%d|%I64d|%I64d",
-      (long)nowLocal,
-      (long)nowServer,
-      connected,
-      login,
-      marginMode,
-      posCount,
-      ordCount,
-      g_seqId,
-      g_lastEventId);
-
-   if(AtomicWriteLines(FILE_STATUS, lines, 1, "STATUS"))
-   {
-      g_lastHeartbeatTs = nowLocal;
-      g_commStatus = (connected == 1) ? "ONLINE / FILE_OK" : "TERMINAL_DISCONNECTED";
-      return true;
-   }
-   g_commStatus = "FILE_WRITE_ERROR";
-   return false;
-}
-
-bool DetectChangesAndGenerateEvents(const SPositionInfo &currPos[], const SOrderInfo &currOrd[])
-{
-   bool hasNewEvents = false;
-   int prevPosCount = ArraySize(g_prevPos);
-   int currPosCount = ArraySize(currPos);
-   int prevOrdCount = ArraySize(g_prevOrd);
-   int currOrdCount = ArraySize(currOrd);
-
-   for(int i = 0; i < prevPosCount; i++)
-   {
-      int currIdx = FindPosIndex(currPos, g_prevPos[i].posId);
-      if(currIdx < 0)
-      {
-         EnqueueEvent("POS_CLOSE",
-            g_prevPos[i].posId,
-            g_prevPos[i].symbol,
-            g_prevPos[i].type,
-            g_prevPos[i].volume,
-            0.0,
-            g_prevPos[i].openPrice,
-            0.0,
-            g_prevPos[i].sl,
-            g_prevPos[i].tp,
-            0,
-            0,
-            g_prevPos[i].magic,
-            g_prevPos[i].comment);
-         hasNewEvents = true;
-      }
-      else
-      {
-         double pt = SymbolInfoDouble(currPos[currIdx].symbol, SYMBOL_POINT);
-         if(pt <= 0.0)
-            pt = 0.00001;
-
-         double volDiff = currPos[currIdx].volume - g_prevPos[i].volume;
-         if(volDiff < -0.0000001)
-         {
-            double closedVol = MathAbs(volDiff);
-            EnqueueEvent("POS_PARTIAL_CLOSE",
-               currPos[currIdx].posId,
-               currPos[currIdx].symbol,
-               currPos[currIdx].type,
-               closedVol,
-               g_prevPos[i].volume,
-               currPos[currIdx].openPrice,
-               0.0,
-               currPos[currIdx].sl,
-               currPos[currIdx].tp,
-               0,
-               0,
-               currPos[currIdx].magic,
-               currPos[currIdx].comment);
-            hasNewEvents = true;
-         }
-         else if(volDiff > 0.0000001)
-         {
-            EnqueueEvent("POS_SCALE_IN",
-               currPos[currIdx].posId,
-               currPos[currIdx].symbol,
-               currPos[currIdx].type,
-               volDiff,
-               g_prevPos[i].volume,
-               currPos[currIdx].openPrice,
-               0.0,
-               currPos[currIdx].sl,
-               currPos[currIdx].tp,
-               0,
-               0,
-               currPos[currIdx].magic,
-               currPos[currIdx].comment);
-            hasNewEvents = true;
-         }
-
-         bool slChanged = (MathAbs(currPos[currIdx].sl - g_prevPos[i].sl) > pt * 0.5);
-         bool tpChanged = (MathAbs(currPos[currIdx].tp - g_prevPos[i].tp) > pt * 0.5);
-
-         if(slChanged || tpChanged)
-         {
-            string modType = "POS_MOD_SLTP";
-            if(slChanged && !tpChanged)
-               modType = "POS_MOD_SL";
-            else if(!slChanged && tpChanged)
-               modType = "POS_MOD_TP";
-
-            EnqueueEvent(modType,
-               currPos[currIdx].posId,
-               currPos[currIdx].symbol,
-               currPos[currIdx].type,
-               currPos[currIdx].volume,
-               0.0,
-               currPos[currIdx].openPrice,
-               0.0,
-               currPos[currIdx].sl,
-               currPos[currIdx].tp,
-               0,
-               0,
-               currPos[currIdx].magic,
-               currPos[currIdx].comment);
-            hasNewEvents = true;
-         }
-      }
-   }
-
-   for(int i = 0; i < currPosCount; i++)
-   {
-      int prevIdx = FindPosIndex(g_prevPos, currPos[i].posId);
-      if(prevIdx < 0)
-      {
-         int fromOrdIdx = FindOrdIndex(g_prevOrd, (ulong)currPos[i].posId);
-         string evName = (fromOrdIdx >= 0) ? "ORD_TRIGGERED" : "POS_OPEN";
-
-         EnqueueEvent(evName,
-            currPos[i].posId,
-            currPos[i].symbol,
-            currPos[i].type,
-            currPos[i].volume,
-            0.0,
-            currPos[i].openPrice,
-            0.0,
-            currPos[i].sl,
-            currPos[i].tp,
-            0,
-            0,
-            currPos[i].magic,
-            currPos[i].comment);
-         hasNewEvents = true;
-      }
-   }
-
-   for(int i = 0; i < prevOrdCount; i++)
-   {
-      int currIdx = FindOrdIndex(currOrd, g_prevOrd[i].ticket);
-      if(currIdx < 0)
-      {
-         int triggeredPosIdx = FindPosIndex(currPos, (long)g_prevOrd[i].ticket);
-         if(triggeredPosIdx < 0)
-         {
-            EnqueueEvent("ORD_DELETE",
-               (long)g_prevOrd[i].ticket,
-               g_prevOrd[i].symbol,
-               g_prevOrd[i].type,
-               g_prevOrd[i].volume,
-               0.0,
-               g_prevOrd[i].priceOpen,
-               g_prevOrd[i].priceStopLimit,
-               g_prevOrd[i].sl,
-               g_prevOrd[i].tp,
-               g_prevOrd[i].typeTime,
-               g_prevOrd[i].expiration,
-               g_prevOrd[i].magic,
-               g_prevOrd[i].comment);
-            hasNewEvents = true;
-         }
-      }
-      else
-      {
-         double pt = SymbolInfoDouble(currOrd[currIdx].symbol, SYMBOL_POINT);
-         if(pt <= 0.0)
-            pt = 0.00001;
-
-         bool priceChanged = (MathAbs(currOrd[currIdx].priceOpen - g_prevOrd[i].priceOpen) > pt * 0.5);
-         bool limitChanged = (MathAbs(currOrd[currIdx].priceStopLimit - g_prevOrd[i].priceStopLimit) > pt * 0.5);
-         bool slChanged    = (MathAbs(currOrd[currIdx].sl - g_prevOrd[i].sl) > pt * 0.5);
-         bool tpChanged    = (MathAbs(currOrd[currIdx].tp - g_prevOrd[i].tp) > pt * 0.5);
-         bool volChanged   = (MathAbs(currOrd[currIdx].volume - g_prevOrd[i].volume) > 0.0000001);
-         bool expChanged   = (currOrd[currIdx].expiration != g_prevOrd[i].expiration || currOrd[currIdx].typeTime != g_prevOrd[i].typeTime);
-
-         if(priceChanged || limitChanged || slChanged || tpChanged || volChanged || expChanged)
-         {
-            EnqueueEvent("ORD_MODIFY",
-               (long)currOrd[currIdx].ticket,
-               currOrd[currIdx].symbol,
-               currOrd[currIdx].type,
-               currOrd[currIdx].volume,
-               0.0,
-               currOrd[currIdx].priceOpen,
-               currOrd[currIdx].priceStopLimit,
-               currOrd[currIdx].sl,
-               currOrd[currIdx].tp,
-               currOrd[currIdx].typeTime,
-               currOrd[currIdx].expiration,
-               currOrd[currIdx].magic,
-               currOrd[currIdx].comment);
-            hasNewEvents = true;
-         }
-      }
-   }
-
-   for(int i = 0; i < currOrdCount; i++)
-   {
-      int prevIdx = FindOrdIndex(g_prevOrd, currOrd[i].ticket);
-      if(prevIdx < 0)
-      {
-         EnqueueEvent("ORD_OPEN",
-            (long)currOrd[i].ticket,
-            currOrd[i].symbol,
-            currOrd[i].type,
-            currOrd[i].volume,
-            0.0,
-            currOrd[i].priceOpen,
-            currOrd[i].priceStopLimit,
-            currOrd[i].sl,
-            currOrd[i].tp,
-            currOrd[i].typeTime,
-            currOrd[i].expiration,
-            currOrd[i].magic,
-            currOrd[i].comment);
-         hasNewEvents = true;
-      }
-   }
-
-   return hasNewEvents;
-}
-
-void CopyPosArray(const SPositionInfo &src[], SPositionInfo &dst[])
-{
-   int n = ArraySize(src);
-   ArrayResize(dst, n);
+//--- 0 = unknown yet, 1 = filled (posId set), 2 = deleted / cancelled / expired / rejected
+int ClassifyVanishedOrder(const ulong ticket, ulong &posId)
+  {
+   posId = 0;
+   int n = ArraySize(g_curPos);
    for(int i = 0; i < n; i++)
-      dst[i] = src[i];
-}
+      if(g_curPos[i].origOrder == ticket)
+        {
+         posId = g_curPos[i].ident;
+         return 1;
+        }
+   if(HistoryOrderSelect(ticket))
+     {
+      ENUM_ORDER_STATE st = (ENUM_ORDER_STATE)HistoryOrderGetInteger(ticket, ORDER_STATE);
+      if(st == ORDER_STATE_FILLED || st == ORDER_STATE_PARTIAL)
+        {
+         posId = (ulong)HistoryOrderGetInteger(ticket, ORDER_POSITION_ID);
+         return 1;
+        }
+      if(st == ORDER_STATE_CANCELED || st == ORDER_STATE_EXPIRED || st == ORDER_STATE_REJECTED)
+         return 2;
+     }
+   return 0;
+  }
 
-void CopyOrdArray(const SOrderInfo &src[], SOrderInfo &dst[])
-{
-   int n = ArraySize(src);
-   ArrayResize(dst, n);
+bool OrdChanged(const SOrd &a, const SOrd &b)
+  {
+   if(MathAbs(a.price - b.price) > 1e-9)
+      return true;
+   if(MathAbs(a.stopLimit - b.stopLimit) > 1e-9)
+      return true;
+   if(MathAbs(a.sl - b.sl) > 1e-9)
+      return true;
+   if(MathAbs(a.tp - b.tp) > 1e-9)
+      return true;
+   if(MathAbs(a.volume - b.volume) > 1e-9)
+      return true;
+   if(a.expType != b.expType)
+      return true;
+   if(a.expGmt != b.expGmt)
+      return true;
+   return false;
+  }
+
+//+------------------------------------------------------------------+
+//| Diff previous state vs current scan -> events                    |
+//+------------------------------------------------------------------+
+void DiffAndEmit(const long nowGmt)
+  {
+   //--- ORDERS first, so ORD_FILLED always precedes the POS_OPEN it produced
+   int nPrevO = ArraySize(g_prevOrd);
+   for(int i = 0; i < nPrevO; i++)
+     {
+      int j = FindOrd(g_curOrd, g_prevOrd[i].ticket);
+      if(j >= 0)
+        {
+         if(OrdChanged(g_prevOrd[i], g_curOrd[j]))
+            EmitOrd("ORD_MODIFY", g_curOrd[j], 0);
+         continue;
+        }
+      ulong posId = 0;
+      int cls = ClassifyVanishedOrder(g_prevOrd[i].ticket, posId);
+      if(cls == 0)
+        {
+         long ms = g_prevOrd[i].missSince;
+         if(ms == 0)
+            ms = nowGmt;
+         if(nowGmt - ms < InpMissingConfirmSec)
+           {
+            SOrd keep = g_prevOrd[i];
+            keep.missSince = ms;
+            AppendOrd(g_curOrd, keep);
+            continue;
+           }
+         cls = 2;
+        }
+      if(cls == 1)
+         EmitOrd("ORD_FILLED", g_prevOrd[i], posId);
+      else
+         EmitOrd("ORD_DELETE", g_prevOrd[i], 0);
+     }
+   int nCurO = ArraySize(g_curOrd);
+   for(int j = 0; j < nCurO; j++)
+      if(FindOrd(g_prevOrd, g_curOrd[j].ticket) < 0)
+         EmitOrd("ORD_OPEN", g_curOrd[j], 0);
+
+   //--- POSITIONS
+   int nPrevP = ArraySize(g_prevPos);
+   for(int i = 0; i < nPrevP; i++)
+     {
+      int j = FindPos(g_curPos, g_prevPos[i].ident);
+      if(j >= 0)
+        {
+         if(g_prevPos[i].type != g_curPos[j].type)
+           {
+            EmitPos("POS_CLOSE", g_prevPos[i], 0.0);
+            EmitPos("POS_OPEN", g_curPos[j], 0.0);
+            continue;
+           }
+         if(g_curPos[j].volume < g_prevPos[i].volume - 1e-8)
+            EmitPos("POS_PARTIAL", g_curPos[j], g_prevPos[i].volume);
+         else
+            if(g_curPos[j].volume > g_prevPos[i].volume + 1e-8)
+               EmitPos("POS_VOLUME", g_curPos[j], g_prevPos[i].volume);
+         if(MathAbs(g_curPos[j].sl - g_prevPos[i].sl) > 1e-9 || MathAbs(g_curPos[j].tp - g_prevPos[i].tp) > 1e-9)
+            EmitPos("POS_MODIFY", g_curPos[j], 0.0);
+         continue;
+        }
+      //--- vanished: never assume closed without proof (anti false-close)
+      bool closed = YM_PositionClosedInHistory(g_prevPos[i].ident);
+      long ms = g_prevPos[i].missSince;
+      if(!closed)
+        {
+         if(ms == 0)
+            ms = nowGmt;
+         if(nowGmt - ms < InpMissingConfirmSec)
+           {
+            SPos keep = g_prevPos[i];
+            keep.missSince = ms;
+            AppendPos(g_curPos, keep);
+            continue;
+           }
+         Print("[SRC] WARNING: position ", g_prevPos[i].ident, " vanished without close deal in history; accepted as closed after ", InpMissingConfirmSec, "s");
+        }
+      EmitPos("POS_CLOSE", g_prevPos[i], 0.0);
+     }
+   int nCurP = ArraySize(g_curPos);
+   for(int j = 0; j < nCurP; j++)
+      if(FindPos(g_prevPos, g_curPos[j].ident) < 0)
+         EmitPos("POS_OPEN", g_curPos[j], 0.0);
+
+   //--- detect any change in state (even without events, e.g. kept/missing markers)
+   if(nCurP != nPrevP || nCurO != nPrevO)
+      g_snapDirty = true;
+  }
+
+//+------------------------------------------------------------------+
+//| Publishing                                                       |
+//+------------------------------------------------------------------+
+bool PublishEvents()
+  {
+   int n = ArraySize(g_events);
+   string lines[];
+   ArrayResize(lines, n + 1);
+   lines[0] = "YMC|" + IntegerToString(YM_PROTO_VERSION) + "|EVENTS|" + (string)(g_nextSeq - 1) + "|" +
+              (string)(long)TimeGMT() + "|" + (string)g_login + "|" + g_session;
    for(int i = 0; i < n; i++)
-      dst[i] = src[i];
-}
+      lines[i + 1] = EvtLine(g_events[i]);
+   return YM_WriteFileAtomic("events.dat", lines, n + 1);
+  }
 
-void UpdateChartComment(int posCount, int ordCount)
-{
-   long login = AccountInfoInteger(ACCOUNT_LOGIN);
-   string modeStr = (AccountInfoInteger(ACCOUNT_MARGIN_MODE) == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING) ? "HEDGING" : "NETTING";
-   string snapTime = (g_lastSnapshotTs > 0) ? TimeToString(g_lastSnapshotTs, TIME_DATE | TIME_SECONDS) : "N/A";
+bool PublishSnapshot(const long nowGmt)
+  {
+   int np = ArraySize(g_prevPos);
+   int no = ArraySize(g_prevOrd);
+   string lines[];
+   ArrayResize(lines, 1 + np + no);
+   ulong seq = g_snapSeq + 1;
+   lines[0] = "YMC|" + IntegerToString(YM_PROTO_VERSION) + "|SNAPSHOT|" + (string)seq + "|" + (string)nowGmt + "|" +
+              (string)g_login + "|" + (string)(g_nextSeq - 1) + "|" + IntegerToString((int)AccountInfoInteger(ACCOUNT_MARGIN_MODE)) + "|" +
+              YM_Clean(g_server) + "|" + g_session;
+   int k = 1;
+   for(int i = 0; i < np; i++)
+     {
+      lines[k] = "P|" + (string)g_prevPos[i].ident + "|" + (string)g_prevPos[i].ticket + "|" + YM_Clean(g_prevPos[i].symbol) + "|" +
+                 IntegerToString(g_prevPos[i].type) + "|" + YM_D(g_prevPos[i].volume) + "|" + YM_D(g_prevPos[i].priceOpen) + "|" +
+                 YM_D(g_prevPos[i].sl) + "|" + YM_D(g_prevPos[i].tp) + "|" + (string)g_prevPos[i].magic + "|" +
+                 (string)g_prevPos[i].timeMsc + "|" + (string)g_prevPos[i].origOrder;
+      k++;
+     }
+   for(int i = 0; i < no; i++)
+     {
+      lines[k] = "O|" + (string)g_prevOrd[i].ticket + "|" + YM_Clean(g_prevOrd[i].symbol) + "|" + IntegerToString(g_prevOrd[i].type) + "|" +
+                 YM_D(g_prevOrd[i].volume) + "|" + YM_D(g_prevOrd[i].price) + "|" + YM_D(g_prevOrd[i].stopLimit) + "|" +
+                 YM_D(g_prevOrd[i].sl) + "|" + YM_D(g_prevOrd[i].tp) + "|" + (string)g_prevOrd[i].magic + "|" +
+                 (string)g_prevOrd[i].timeSetup + "|" + IntegerToString(g_prevOrd[i].expType) + "|" + (string)g_prevOrd[i].expGmt;
+      k++;
+     }
+   if(!YM_WriteFileAtomic("snapshot.dat", lines, k))
+      return false;
+   g_snapSeq = seq;
+   g_snapGmt = nowGmt;
+   g_snapDirty = false;
+   return true;
+  }
 
-   string text = StringFormat(
-      "=== YANAMIKU MT5 SOURCE MONITOR ===\n"
-      "Source Account Login : %I64d (%s)\n"
-      "Jumlah Posisi        : %d\n"
-      "Jumlah Pending Order : %d\n"
-      "Last Snapshot Time   : %s (Seq #%I64d)\n"
-      "Last Event ID        : %I64d (Queue: %d | Ack: %I64d)\n"
-      "Communication Status : %s",
-      login,
-      modeStr,
-      posCount,
-      ordCount,
-      snapTime,
-      g_seqId,
-      g_lastEventId,
-      ArraySize(g_eventQueue),
-      g_lastAckEventId,
-      g_commStatus
-   );
-   Comment(text);
-}
+bool PublishStatus(const string state)
+  {
+   string lines[1];
+   lines[0] = "YMC|" + IntegerToString(YM_PROTO_VERSION) + "|STATUS|" + (string)(long)TimeGMT() + "|" + state + "|" +
+              (string)g_login + "|" + IntegerToString(ArraySize(g_prevPos)) + "|" + IntegerToString(ArraySize(g_prevOrd)) + "|" +
+              (string)(g_nextSeq - 1) + "|" + (string)g_snapSeq + "|" + (string)g_snapGmt + "|" + g_session;
+   return YM_WriteFileAtomic("status.dat", lines, 1);
+  }
 
-void RunSyncCycle(bool forceHeartbeat)
-{
-   if(g_isSyncing)
+//--- read destination ack (mapping.dat) and destination heartbeat (status_dest.dat); compact journal
+void ReadDestinationAndCompact()
+  {
+   string ln[];
+   string p[];
+   int rc = YM_ReadFileLines("mapping.dat", ln);
+   if(rc == YM_READ_OK && YM_ParseHeader(ln[0], "MAPPING", p) == 0 && ArraySize(p) > 6)
+     {
+      long srcLogin = StringToInteger(p[5]);
+      ulong ack = YM_PU(p[6]);
+      if(srcLogin == 0 || srcLogin == g_login)
+        {
+         if(ack > g_nextSeq - 1)
+           {
+            YM_Log("ACK " + (string)ack + " is ahead of journal head " + (string)(g_nextSeq - 1) + " (stale mapping?) - ignored");
+           }
+         else
+           {
+            g_ackSeq = ack;
+            int n = ArraySize(g_events);
+            int keepFrom = 0;
+            while(keepFrom < n && g_events[keepFrom].seq <= ack)
+               keepFrom++;
+            if(keepFrom > 0)
+              {
+               for(int i = keepFrom; i < n; i++)
+                  g_events[i - keepFrom] = g_events[i];
+               ArrayResize(g_events, n - keepFrom);
+               g_journalDirty = true;
+               YM_Log("journal compacted: " + IntegerToString(keepFrom) + " acknowledged event(s) removed");
+              }
+           }
+        }
+     }
+   rc = YM_ReadFileLines("status_dest.dat", ln);
+   if(rc == YM_READ_OK && YM_ParseHeader(ln[0], "DSTATUS", p) == 0 && ArraySize(p) > 5)
+     {
+      g_destHb = StringToInteger(p[3]);
+      g_destState = p[4];
+     }
+   long age = (long)TimeGMT() - g_destHb;
+   if(g_destHb == 0)
+      g_comm = "WAITING FOR DESTINATION (no heartbeat yet)";
+   else
+      if(age > 30)
+         g_comm = "DESTINATION HEARTBEAT STALE (" + (string)age + "s) - events kept in journal";
+      else
+         g_comm = "OK - destination " + g_destState + " (heartbeat " + (string)age + "s ago, ack=" + (string)g_ackSeq + ")";
+  }
+
+//+------------------------------------------------------------------+
+//| State restore after restart                                      |
+//+------------------------------------------------------------------+
+void RestoreState()
+  {
+   ulong maxSeq = 0;
+   string ln[];
+   string p[];
+
+   int rc = YM_ReadFileLines("events.dat", ln);
+   if(rc == YM_READ_OK)
+     {
+      int hr = YM_ParseHeader(ln[0], "EVENTS", p);
+      if(hr == 0 && ArraySize(p) > 3)
+        {
+         maxSeq = YM_MaxU(maxSeq, YM_PU(p[3]));
+         int n = ArraySize(ln);
+         for(int i = 1; i < n; i++)
+           {
+            string r[];
+            StringSplit(ln[i], '|', r);
+            SEvt e;
+            if(ParseEvtRow(r, e))
+              {
+               int m = ArraySize(g_events);
+               ArrayResize(g_events, m + 1);
+               g_events[m] = e;
+               maxSeq = YM_MaxU(maxSeq, e.seq);
+              }
+           }
+         Print("[SRC] journal restored: ", ArraySize(g_events), " un-acknowledged event(s)");
+        }
+      else
+         Print("[SRC] events.dat header invalid/version mismatch (code ", hr, ") - journal not restored");
+     }
+   else
+      if(rc != YM_READ_MISSING)
+         Print("[SRC] events.dat unusable: ", YM_ReadText(rc), " - journal not restored");
+
+   rc = YM_ReadFileLines("status.dat", ln);
+   if(rc == YM_READ_OK && YM_ParseHeader(ln[0], "STATUS", p) == 0 && ArraySize(p) > 8)
+      maxSeq = YM_MaxU(maxSeq, YM_PU(p[8]));
+
+   rc = YM_ReadFileLines("snapshot.dat", ln);
+   if(rc == YM_READ_OK && YM_ParseHeader(ln[0], "SNAPSHOT", p) == 0 && ArraySize(p) > 6)
+     {
+      maxSeq = YM_MaxU(maxSeq, YM_PU(p[6]));
+      g_snapSeq = YM_PU(p[3]);
+      if(StringToInteger(p[5]) == g_login)
+        {
+         int n = ArraySize(ln);
+         bool good = true;
+         SPos tp[];
+         SOrd to2[];
+         for(int i = 1; i < n && good; i++)
+           {
+            string r[];
+            int c = StringSplit(ln[i], '|', r);
+            if(c >= 12 && r[0] == "P")
+              {
+               SPos x;
+               x.ident = YM_PU(r[1]);
+               x.ticket = YM_PU(r[2]);
+               x.symbol = r[3];
+               x.type = (int)StringToInteger(r[4]);
+               x.volume = YM_PD(r[5]);
+               x.priceOpen = YM_PD(r[6]);
+               x.sl = YM_PD(r[7]);
+               x.tp = YM_PD(r[8]);
+               x.magic = StringToInteger(r[9]);
+               x.timeMsc = StringToInteger(r[10]);
+               x.origOrder = YM_PU(r[11]);
+               x.missSince = 0;
+               AppendPos(tp, x);
+              }
+            else
+               if(c >= 13 && r[0] == "O")
+                 {
+                  SOrd y;
+                  y.ticket = YM_PU(r[1]);
+                  y.symbol = r[2];
+                  y.type = (int)StringToInteger(r[3]);
+                  y.volume = YM_PD(r[4]);
+                  y.price = YM_PD(r[5]);
+                  y.stopLimit = YM_PD(r[6]);
+                  y.sl = YM_PD(r[7]);
+                  y.tp = YM_PD(r[8]);
+                  y.magic = StringToInteger(r[9]);
+                  y.timeSetup = StringToInteger(r[10]);
+                  y.expType = (int)StringToInteger(r[11]);
+                  y.expGmt = StringToInteger(r[12]);
+                  y.missSince = 0;
+                  AppendOrd(to2, y);
+                 }
+               else
+                  good = false;
+           }
+         if(good)
+           {
+            CopyPosArray(tp, g_prevPos);
+            CopyOrdArray(to2, g_prevOrd);
+            g_havePrev = true;
+            Print("[SRC] previous snapshot restored (", ArraySize(g_prevPos), " pos, ", ArraySize(g_prevOrd),
+                  " orders): changes made while this EA was offline will be emitted as events");
+           }
+        }
+      else
+         Print("[SRC] snapshot belongs to another account - ignored");
+     }
+
+   if(maxSeq == 0)
+     {
+      g_nextSeq = (ulong)TimeGMT() * 1000;
+      Print("[SRC] no prior state: sequence starts at time-based base ", g_nextSeq);
+     }
+   else
+      g_nextSeq = maxSeq + 1;
+  }
+
+//+------------------------------------------------------------------+
+//| Chart comment                                                    |
+//+------------------------------------------------------------------+
+void UpdateComment(const bool force)
+  {
+   ulong nowMs = GetTickCount64();
+   if(!force && nowMs - g_lastCommentMs < 1000)
       return;
-   g_isSyncing = true;
+   g_lastCommentMs = nowMs;
+   string s = "===== YanaMiku SourceMonitor (READ-ONLY) =====\n";
+   s += "Source Account Login : " + (string)g_login + "  [" + g_server + "]\n";
+   s += "Terminal Connected   : " + (g_connected ? "YES" : "NO") + "\n";
+   s += "Positions            : " + IntegerToString(ArraySize(g_prevPos)) + "\n";
+   s += "Pending Orders       : " + IntegerToString(ArraySize(g_prevOrd)) + "\n";
+   s += "Last Snapshot Time   : " + (g_snapGmt > 0 ? TimeToString((datetime)g_snapGmt, TIME_DATE | TIME_SECONDS) + " GMT (seq " + (string)g_snapSeq + ")" : "-") + "\n";
+   s += "Last Event ID        : " + (string)g_lastEventId + " (" + g_lastEventType + ")\n";
+   s += "Journal (unacked)    : " + IntegerToString(ArraySize(g_events)) + "  dropped=" + (string)g_dropped + "\n";
+   s += "Communication Status : " + g_comm + "\n";
+   s += "Last Transaction     : " + g_lastTx + " (count " + (string)g_txCount + ")\n";
+   if(g_lastErr != "")
+      s += "Last Error           : " + g_lastErr + "\n";
+   Comment(s);
+  }
 
-   ReadAckAndPruneEvents();
+//+------------------------------------------------------------------+
+//| Main cycle                                                       |
+//+------------------------------------------------------------------+
+void RunCycle()
+  {
+   if(g_inCycle)
+      return;
+   g_inCycle = true;
 
-   SPositionInfo currPos[];
-   SOrderInfo    currOrd[];
-   CollectLivePositions(currPos);
-   CollectLiveOrders(currOrd);
+   long nowGmt = (long)TimeGMT();
+   ulong nowMs = GetTickCount64();
+   g_connected = (TerminalInfoInteger(TERMINAL_CONNECTED) != 0);
 
-   bool changed = DetectChangesAndGenerateEvents(currPos, currOrd);
+   if(!g_connected)
+     {
+      //--- do NOT scan: an offline terminal must never look like "everything closed"
+      if(nowMs - g_lastHbMs >= (ulong)InpHeartbeatMs)
+        {
+         PublishStatus("DISCONNECTED");
+         g_lastHbMs = nowMs;
+        }
+      UpdateComment(false);
+      g_inCycle = false;
+      return;
+     }
 
-   if(changed)
-   {
-      if(SaveEventQueue())
-      {
-         CopyPosArray(currPos, g_prevPos);
-         CopyOrdArray(currOrd, g_prevOrd);
-         SaveSourceState();
-         PublishSnapshot(currPos, currOrd);
-      }
-   }
+   if(!ScanTerminal())
+     {
+      g_scanFails++;
+      g_lastErr = "scan inconsistent (positions/orders changed during scan), retrying";
+      g_inCycle = false;
+      return;
+     }
+
+   if(!g_havePrev)
+     {
+      CopyPosArray(g_curPos, g_prevPos);
+      CopyOrdArray(g_curOrd, g_prevOrd);
+      g_havePrev = true;
+      g_snapDirty = true;
+      g_journalDirty = true;
+      Print("[SRC] baseline taken: ", ArraySize(g_prevPos), " positions, ", ArraySize(g_prevOrd), " pending orders");
+     }
    else
-   {
-      if(g_lastSnapshotTs == 0 || (TimeLocal() - g_lastSnapshotTs) >= 2)
-         PublishSnapshot(currPos, currOrd);
-   }
+     {
+      DiffAndEmit(nowGmt);
+      CopyPosArray(g_curPos, g_prevPos);
+      CopyOrdArray(g_curOrd, g_prevOrd);
+     }
 
-   int hbSec = MathMax(1, InpHeartbeatIntervalMs / 1000);
-   if(forceHeartbeat || changed || g_lastHeartbeatTs == 0 ||
-      (int)(GetTickCount64() % (ulong)MathMax(1, InpHeartbeatIntervalMs)) < InpSyncIntervalMs ||
-      (TimeLocal() - g_lastHeartbeatTs) >= hbSec)
-   {
-      PublishStatus(ArraySize(currPos), ArraySize(currOrd));
-   }
+   if(nowMs - g_lastAckMs >= 1000)
+     {
+      ReadDestinationAndCompact();
+      g_lastAckMs = nowMs;
+     }
 
-   UpdateChartComment(ArraySize(currPos), ArraySize(currOrd));
-   g_isSyncing = false;
-}
+   //--- publish: events first, snapshot second, status last (readers rely on this order)
+   bool journalOk = true;
+   if(g_journalDirty)
+     {
+      if(PublishEvents())
+         g_journalDirty = false;
+      else
+         journalOk = false;
+     }
+   if(journalOk && (g_snapDirty || nowGmt - g_snapGmt >= InpForceSnapshotSec))
+     {
+      if(!PublishSnapshot(nowGmt))
+         journalOk = false;
+     }
+   if(nowMs - g_lastHbMs >= (ulong)InpHeartbeatMs)
+     {
+      if(PublishStatus(journalOk ? "RUNNING" : "WRITE_ERROR"))
+         g_lastHbMs = nowMs;
+     }
+   UpdateComment(false);
+   g_inCycle = false;
+  }
 
+//+------------------------------------------------------------------+
+//| Expert handlers                                                  |
+//+------------------------------------------------------------------+
 int OnInit()
-{
-   if(InpSyncIntervalMs < 20 || InpSyncIntervalMs > 10000)
-   {
-      Print("[YanaMiku-Source] Invalid InpSyncIntervalMs: ", InpSyncIntervalMs);
+  {
+   if(InpScanIntervalMs < 50 || InpScanIntervalMs > 10000)
+     {
+      Print("[SRC] INIT ERROR: InpScanIntervalMs must be 50..10000");
       return INIT_PARAMETERS_INCORRECT;
-   }
-   if(InpHeartbeatIntervalMs < 100 || InpHeartbeatIntervalMs > 30000)
-   {
-      Print("[YanaMiku-Source] Invalid InpHeartbeatIntervalMs: ", InpHeartbeatIntervalMs);
+     }
+   if(InpHeartbeatMs < 200 || InpHeartbeatMs > 60000)
+     {
+      Print("[SRC] INIT ERROR: InpHeartbeatMs must be 200..60000");
       return INIT_PARAMETERS_INCORRECT;
-   }
-   if(InpSourceMagicFilter < 0)
-   {
-      Print("[YanaMiku-Source] Invalid InpSourceMagicFilter: ", InpSourceMagicFilter);
+     }
+   if(InpForceSnapshotSec < 1 || InpForceSnapshotSec > 3600)
+     {
+      Print("[SRC] INIT ERROR: InpForceSnapshotSec must be 1..3600");
       return INIT_PARAMETERS_INCORRECT;
-   }
-
-   if(!EnsureCopierFolder())
-   {
-      Print("[YanaMiku-Source] Failed to create FILE_COMMON\\", COPIER_FOLDER);
+     }
+   if(InpMissingConfirmSec < 1 || InpMissingConfirmSec > 600)
+     {
+      Print("[SRC] INIT ERROR: InpMissingConfirmSec must be 1..600");
+      return INIT_PARAMETERS_INCORRECT;
+     }
+   if(InpMaxJournalEvents < 100 || InpMaxJournalEvents > 1000000)
+     {
+      Print("[SRC] INIT ERROR: InpMaxJournalEvents must be 100..1000000");
+      return INIT_PARAMETERS_INCORRECT;
+     }
+   if(MQLInfoInteger(MQL_TESTER) != 0)
+     {
+      Print("[SRC] INIT ERROR: not supported in Strategy Tester");
       return INIT_FAILED;
-   }
+     }
 
-   LoadEventQueue();
-   bool stateRestored = LoadSourceState();
+   g_login  = AccountInfoInteger(ACCOUNT_LOGIN);
+   g_server = AccountInfoString(ACCOUNT_SERVER);
+   if(g_login <= 0)
+     {
+      Print("[SRC] INIT ERROR: terminal is not logged in to an account");
+      return INIT_FAILED;
+     }
+   if(AccountInfoInteger(ACCOUNT_TRADE_ALLOWED) != 0)
+      Print("[SRC] NOTE: account allows trading (not an investor login). This EA is still strictly read-only, but use the INVESTOR password on Source for extra safety.");
 
-   SPositionInfo initPos[];
-   SOrderInfo    initOrd[];
-   CollectLivePositions(initPos);
-   CollectLiveOrders(initOrd);
+   g_session = (string)(long)TimeGMT();
+   bool fc = FolderCreate(YM_FOLDER_NAME, FILE_COMMON);
+   if(!fc)
+      YM_Log("FolderCreate returned false (folder may already exist) err=" + IntegerToString(GetLastError()));
 
-   if(!stateRestored)
-   {
-      CopyPosArray(initPos, g_prevPos);
-      CopyOrdArray(initOrd, g_prevOrd);
-      SaveSourceState();
-      LogMsg("Initialized fresh baseline from active positions/orders.");
-   }
-   else
-   {
-      LogMsg("Restored prior Source baseline; checking offline deltas.");
-   }
+   RestoreState();
 
-   RunSyncCycle(true);
-   EventSetMillisecondTimer(InpSyncIntervalMs);
-   LogMsg("SourceMonitor started in strict read-only mode.");
+   if(!EventSetMillisecondTimer(InpScanIntervalMs))
+     {
+      Print("[SRC] INIT ERROR: cannot start timer");
+      return INIT_FAILED;
+     }
+   Print("[SRC] SourceMonitor started. Account ", g_login, " @ ", g_server, ". Next event seq=", g_nextSeq);
+   RunCycle();
+   UpdateComment(true);
    return INIT_SUCCEEDED;
-}
+  }
 
 void OnDeinit(const int reason)
-{
-   (void)reason;
+  {
    EventKillTimer();
-   SaveSourceState();
+   PublishStatus("STOPPED");
    Comment("");
-   LogMsg("SourceMonitor stopped.");
-}
-
-void OnTick()
-{
-   RunSyncCycle(false);
-}
+   Print("[SRC] SourceMonitor stopped, reason=", reason);
+  }
 
 void OnTimer()
-{
-   RunSyncCycle(false);
-}
+  {
+   RunCycle();
+  }
 
 void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &request, const MqlTradeResult &result)
-{
-   (void)trans;
-   (void)request;
-   (void)result;
-   RunSyncCycle(false);
-}
+  {
+   g_txCount++;
+   g_lastTx = EnumToString(trans.type);
+   RunCycle();
+  }
+
+void OnTick()
+  {
+  }
+//+------------------------------------------------------------------+
