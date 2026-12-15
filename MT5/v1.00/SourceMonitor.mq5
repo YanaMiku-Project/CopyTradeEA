@@ -3,14 +3,16 @@
 //|            YanaMiku MT5 Local Trade Copier  -  SOURCE (READ-ONLY) |
 //+------------------------------------------------------------------+
 #property copyright   "YanaMiku"
-#property version     "1.00"
+#property version     "1.10"
 #property description "READ-ONLY monitor for the Source account (login with INVESTOR password)."
-#property description "Publishes snapshot/events/status into FILE_COMMON\\YanaMikuCopier\\"
+#property description "Publishes snapshot/events/status into FILE_COMMON\\YanaMikuCopier[_channel]\\"
 #property description "This EA NEVER sends any trade request."
 
 //--- protocol constants
-#define YM_FOLDER_NAME     "YanaMikuCopier"
-#define YM_FOLDER          "YanaMikuCopier\\"
+string g_folderName = "YanaMikuCopier";
+string g_folder     = "YanaMikuCopier\\";
+#define YM_FOLDER_NAME     g_folderName
+#define YM_FOLDER          g_folder
 #define YM_PROTO_VERSION   1
 
 #define YM_READ_OK         0
@@ -20,6 +22,8 @@
 #define YM_READ_LOCKED     4
 
 //--- inputs
+input string InpChannel         = "";     // Channel name (must match the Destination EA; empty = default)
+input long   InpIgnoreMagic     = 0;      // Ignore trades with this magic (0 = off). Use Destination copy magic to avoid copy loops
 input int  InpScanIntervalMs    = 200;    // Scan interval (ms)
 input int  InpHeartbeatMs       = 1000;   // Heartbeat / status interval (ms)
 input int  InpForceSnapshotSec  = 3;      // Re-publish snapshot at least every N seconds
@@ -117,6 +121,30 @@ bool   g_inCycle        = false;
 //+------------------------------------------------------------------+
 //| Generic helpers                                                  |
 //+------------------------------------------------------------------+
+bool YM_SetChannel()
+  {
+   string c = InpChannel;
+   StringTrimLeft(c);
+   StringTrimRight(c);
+   int n = StringLen(c);
+   for(int i = 0; i < n; i++)
+     {
+      ushort ch = StringGetCharacter(c, i);
+      bool ok = (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_' || ch == '-';
+      if(!ok)
+        {
+         Print("[SRC] INIT ERROR: InpChannel may only contain letters, digits, '_' and '-'");
+         return false;
+        }
+     }
+   if(n > 0)
+     {
+      g_folderName = "YanaMikuCopier_" + c;
+      g_folder = g_folderName + "\\";
+     }
+   return true;
+  }
+
 void YM_Log(const string msg)
   {
    if(InpLogEnabled)
@@ -500,6 +528,8 @@ bool ScanTerminal()
       ulong tk = PositionGetTicket(i);
       if(tk == 0)
          return false;
+      if(InpIgnoreMagic != 0 && PositionGetInteger(POSITION_MAGIC) == InpIgnoreMagic)
+         continue;
       SPos p;
       p.ticket    = tk;
       p.ident     = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
@@ -526,6 +556,8 @@ bool ScanTerminal()
          return false;
       int otype = (int)OrderGetInteger(ORDER_TYPE);
       if(otype < (int)ORDER_TYPE_BUY_LIMIT || otype > (int)ORDER_TYPE_SELL_STOP_LIMIT)
+         continue;
+      if(InpIgnoreMagic != 0 && OrderGetInteger(ORDER_MAGIC) == InpIgnoreMagic)
          continue;
       SOrd o;
       o.ticket    = ot;
@@ -1034,6 +1066,8 @@ void RunCycle()
 //+------------------------------------------------------------------+
 int OnInit()
   {
+   if(!YM_SetChannel())
+      return INIT_PARAMETERS_INCORRECT;
    if(InpScanIntervalMs < 50 || InpScanIntervalMs > 10000)
      {
       Print("[SRC] INIT ERROR: InpScanIntervalMs must be 50..10000");

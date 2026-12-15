@@ -3,15 +3,17 @@
 //|        YanaMiku MT5 Local Trade Copier  -  DESTINATION EXECUTOR   |
 //+------------------------------------------------------------------+
 #property copyright   "YanaMiku"
-#property version     "1.00"
+#property version     "1.10"
 #property description "Destination executor. Attach to the Destination MT5 (login with TRADING password)."
-#property description "Reads FILE_COMMON\\YanaMikuCopier\\ written by SourceMonitor and mirrors trades."
+#property description "Reads FILE_COMMON\\YanaMikuCopier[_channel]\\ written by SourceMonitor (MT5 or MT4) and mirrors trades."
 
 #include <Trade\Trade.mqh>
 
 //--- protocol constants
-#define YM_FOLDER_NAME     "YanaMikuCopier"
-#define YM_FOLDER          "YanaMikuCopier\\"
+string g_folderName = "YanaMikuCopier";
+string g_folder     = "YanaMikuCopier\\";
+#define YM_FOLDER_NAME     g_folderName
+#define YM_FOLDER          g_folder
 #define YM_PROTO_VERSION   1
 
 #define YM_READ_OK         0
@@ -37,6 +39,7 @@
 #define EX_WAIT            3
 
 //--- inputs
+input string InpChannel              = "";         // Channel name (must match the Source EA; empty = default)
 input bool   InpCopierEnabled        = true;       // Copier enabled (false = pause everything)
 input double InpLotMultiplier        = 1.0;        // Lot multiplier (used when Fixed Lot = 0)
 input double InpFixedLot             = 0.0;        // Fixed lot per Source position (0 = disabled)
@@ -229,6 +232,30 @@ bool     g_inCycle          = false;
 //+------------------------------------------------------------------+
 //| Generic helpers                                                  |
 //+------------------------------------------------------------------+
+bool YM_SetChannel()
+  {
+   string c = InpChannel;
+   StringTrimLeft(c);
+   StringTrimRight(c);
+   int n = StringLen(c);
+   for(int i = 0; i < n; i++)
+     {
+      ushort ch = StringGetCharacter(c, i);
+      bool ok = (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_' || ch == '-';
+      if(!ok)
+        {
+         Print("[DST] INIT ERROR: InpChannel may only contain letters, digits, '_' and '-'");
+         return false;
+        }
+     }
+   if(n > 0)
+     {
+      g_folderName = "YanaMikuCopier_" + c;
+      g_folder = g_folderName + "\\";
+     }
+   return true;
+  }
+
 void YM_Log(const string msg)
   {
    if(InpLogEnabled)
@@ -3217,6 +3244,8 @@ bool ValidateInputs()
 
 int OnInit()
   {
+   if(!YM_SetChannel())
+      return INIT_PARAMETERS_INCORRECT;
    if(!ValidateInputs())
       return INIT_PARAMETERS_INCORRECT;
    if(MQLInfoInteger(MQL_TESTER) != 0)
