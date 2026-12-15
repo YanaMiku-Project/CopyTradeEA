@@ -557,7 +557,7 @@ bool PrepareSymbol(const string sym, string &why)
       why = "symbol not available on Destination: " + sym;
       return false;
      }
-   if(MarketInfo(sym, MODE_LOTMIN) <= 0.0)
+   if(MarketInfo(sym, MODE_MINLOT) <= 0.0)
      {
       why = "invalid volume specification for " + sym;
       return false;
@@ -585,7 +585,7 @@ int VolDigits(const double step)
 double NormVolume(const string sym, const double v, const bool raiseToMin)
   {
    double step = MarketInfo(sym, MODE_LOTSTEP);
-   double vmin = MarketInfo(sym, MODE_LOTMIN);
+   double vmin = MarketInfo(sym, MODE_MINLOT);
    if(step <= 0.0)
       step = vmin;
    if(step <= 0.0 || vmin <= 0.0 || v <= 0.0)
@@ -1814,12 +1814,12 @@ int DeleteDestPending(const ulong ticket, string &err)
 //+------------------------------------------------------------------+
 //| Market position copy (HEDGING)                                   |
 //+------------------------------------------------------------------+
-//--- sends one or more market orders (chunks of at most MODE_LOTMAX) and records mapping rows
+//--- sends one or more market orders (chunks of at most MODE_MAXLOT) and records mapping rows
 int SendMarket(const ulong ident, const string sym, const int ptype, const double volume, const double sl, const double tp,
                const double srcVolInit, const double srcVolRef, const bool withIntent, string &err)
   {
-   double vmax = MarketInfo(sym, MODE_LOTMAX);
-   double vmin = MarketInfo(sym, MODE_LOTMIN);
+   double vmax = MarketInfo(sym, MODE_MAXLOT);
+   double vmin = MarketInfo(sym, MODE_MINLOT);
    if(vmax <= 0.0)
       vmax = volume;
    double remaining = volume;
@@ -1990,7 +1990,7 @@ int ReduceVolume(const ulong srcId, const double amount, string &err)
       string sym = OrderSymbol();
       double v = OrderLots();
       double step = MarketInfo(sym, MODE_LOTSTEP);
-      double vmin = MarketInfo(sym, MODE_LOTMIN);
+      double vmin = MarketInfo(sym, MODE_MINLOT);
       if(step <= 0.0)
          step = vmin;
       double take = MathMin(v, left);
@@ -2164,7 +2164,7 @@ int OpenCopyPending(const ulong ticket, const string srcSym, const int otype, co
       AddRow(SRC_ORD, ticket, DST_ORD, 0, srcVol, srcVol, sym);
       return EX_OK;
      }
-   double vmax = MarketInfo(sym, MODE_LOTMAX);
+   double vmax = MarketInfo(sym, MODE_MAXLOT);
    if(vmax > 0.0 && vol > vmax)
      {
       Print("[DST] NOTE pending ", MakeTag(SRC_ORD, ticket), ": volume clamped to broker maximum ", DoubleToString(vmax, 2));
